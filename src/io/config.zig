@@ -28,6 +28,12 @@ const DEFAULT_PROMPT_TEMPLATE =
     \\请返回格式：{{"anime_name": "识别到的动画名称"}}
 ;
 
+pub const CliOptions = struct {
+    config_path: []const u8,
+};
+
+pub const default_config_path = "config.toml";
+
 /// 从config.toml加载配置
 pub fn loadFromFile(alloc: std.mem.Allocator, path: []const u8) !AppConfig {
     var cfg = try defaultConfig(alloc);
@@ -155,6 +161,8 @@ pub fn loadFromFile(alloc: std.mem.Allocator, path: []const u8) !AppConfig {
         }
     }
 
+    try resolvePathsRelativeToConfig(alloc, path, &cfg);
+
     return cfg;
 }
 
@@ -180,64 +188,36 @@ fn getDefault(alloc: std.mem.Allocator) !AppConfig {
     };
 }
 
-/// 从命令行参数解析配置
-pub fn parseArgs(alloc: std.mem.Allocator, args: [][:0]u8) !AppConfig {
-    var cfg = try getDefault(alloc);
-
-    try applyArgsOverrides(alloc, &cfg, args);
-    return cfg;
-}
-
-/// 将命令行参数覆盖到现有配置上。
+/// 解析启动参数，只接受配置文件路径。
 ///
-/// 位置参数为 `<base> <anime> <use_cn>`，并支持 `debug/--debug/-d`。
-pub fn applyArgsOverrides(alloc: std.mem.Allocator, cfg: *AppConfig, args: [][:0]u8) !void {
-    var pos: [3][]const u8 = .{ "", "", "" };
-    var pos_len: usize = 0;
+/// 支持：
+/// - 无参数：默认读取当前目录的 config.toml
+/// - `--config path` / `-c path`
+/// - 单个位置参数作为配置文件路径
+pub fn parseCliOptions(args: []const [:0]const u8) !CliOptions {
+    var config_path: []const u8 = default_config_path;
+    var seen_positional = false;
 
     if (args.len > 1) {
         var i: usize = 1;
         while (i < args.len) : (i += 1) {
-            const a = std.mem.sliceTo(args[i], 0);
-            if (std.ascii.eqlIgnoreCase(a, "debug") or
-                std.mem.eql(u8, a, "--debug") or
-                std.mem.eql(u8, a, "-d"))
-            {
-                cfg.debug = true;
+            const arg = std.mem.sliceTo(args[i], 0);
+            if (std.mem.eql(u8, arg, "--config") or std.mem.eql(u8, arg, "-c")) {
+                i += 1;
+                if (i >= args.len) return error.MissingConfigPath;
+                config_path = std.mem.sliceTo(args[i], 0);
                 continue;
             }
-            if (pos_len < pos.len) {
-                pos[pos_len] = a;
-                pos_len += 1;
+            if (std.mem.eql(u8, arg, "--help") or std.mem.eql(u8, arg, "-h")) {
+                return error.ShowUsage;
             }
+            if (seen_positional) return error.UnexpectedArgument;
+            config_path = arg;
+            seen_positional = true;
         }
     }
 
-    if (pos_len >= 1 and pos[0].len > 0) {
-        alloc.free(cfg.base);
-        cfg.base = try alloc.dupe(u8, pos[0]);
-    }
-    if (pos_len >= 2 and pos[1].len > 0) {
-        alloc.free(cfg.anime);
-        cfg.anime = try alloc.dupe(u8, pos[1]);
-    }
-    if (pos_len >= 3 and pos[2].len > 0) {
-        cfg.use_cn = parseBoolArg(pos[2], cfg.use_cn);
-    }
-}
-
-/// 解析命令行 bool 参数（兼容 1/0、true/false、yes/no、on/off）；无法解析时返回 default。
-fn parseBoolArg(s: []const u8, default: bool) bool {
-    if (s.len == 0) return default;
-    if (std.mem.eql(u8, s, "1") or
-        std.ascii.eqlIgnoreCase(s, "true") or
-        std.ascii.eqlIgnoreCase(s, "yes") or
-        std.ascii.eqlIgnoreCase(s, "on")) return true;
-    if (std.mem.eql(u8, s, "0") or
-        std.ascii.eqlIgnoreCase(s, "false") or
-        std.ascii.eqlIgnoreCase(s, "no") or
-        std.ascii.eqlIgnoreCase(s, "off")) return false;
-    return default;
+    return .{ .config_path = config_path };
 }
 
 /// 释放 `AppConfig` 内所有由 `alloc` 分配的字段。
@@ -305,6 +285,20 @@ fn replaceOwnedStringArray(alloc: std.mem.Allocator, dst: *[]const []const u8, s
     }
     for (src, 0..) |s, i| out[i] = try alloc.dupe(u8, s);
     dst.* = out;
+}
+
+fn resolvePathsRelativeToConfig(alloc: std.mem.Allocator, config_path: []const u8, cfg: *AppConfig) !void {
+    try resolveOwnedPathField(alloc, config_path, &cfg.base);
+    try resolveOwnedPathField(alloc, config_path, &cfg.anime);
+}
+
+fn resolveOwnedPathField(alloc: std.mem.Allocator, config_path: []const u8, field: *[]const u8) !void {
+    if (std.fs.path.isAbsolute(field.*)) return;
+
+    const config_dir = std.fs.path.dirname(config_path) orelse ".";
+    const resolved = try std.fs.path.resolve(alloc, &[_][]const u8{ config_dir, field.* });
+    alloc.free(field.*);
+    field.* = resolved;
 }
 
 /// 将解析到的 TOML 键值对应用到 `AppConfig`。
@@ -445,4 +439,22 @@ fn parseTomlStringArrayLine(alloc: std.mem.Allocator, out: *std.ArrayList([]cons
         }
         i += j;
     }
+}
+
+test "parseCliOptions: default config" {
+    const args = [_][:0]const u8{"aaa"};
+    const opts = try parseCliOptions(args[0..]);
+    try std.testing.expectEqualStrings(default_config_path, opts.config_path);
+}
+
+test "parseCliOptions: explicit config flag" {
+    const args = [_][:0]const u8{ "aaa", "--config", "custom.toml" };
+    const opts = try parseCliOptions(args[0..]);
+    try std.testing.expectEqualStrings("custom.toml", opts.config_path);
+}
+
+test "parseCliOptions: positional config path" {
+    const args = [_][:0]const u8{ "aaa", "alt-config.toml" };
+    const opts = try parseCliOptions(args[0..]);
+    try std.testing.expectEqualStrings("alt-config.toml", opts.config_path);
 }

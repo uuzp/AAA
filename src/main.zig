@@ -9,6 +9,7 @@ const scan = @import("io/scan.zig");
 const link_ops = @import("io/link.zig");
 const rename_ops = @import("io/rename.zig");
 const util = @import("io/util.zig");
+const builtin = @import("builtin");
 
 const WorkItem = scan.WorkItem;
 
@@ -29,18 +30,48 @@ pub fn main() !void {
     const args = try std.process.argsAlloc(alloc);
     defer std.process.argsFree(alloc, args);
 
-    var cfg = config.loadFromFile(alloc, "config.toml") catch |err| blk: {
-        if (err == error.FileNotFound) break :blk try config.defaultConfig(alloc);
+    const cli = config.parseCliOptions(args) catch |err| switch (err) {
+        error.ShowUsage => {
+            printUsage();
+            return;
+        },
+        error.MissingConfigPath => {
+            std.debug.print("[ERROR] --config/-c 后面必须提供配置文件路径\n", .{});
+            printUsage();
+            return err;
+        },
+        error.UnexpectedArgument => {
+            std.debug.print("[ERROR] 只支持一个配置文件路径参数\n", .{});
+            printUsage();
+            return err;
+        },
+        else => return err,
+    };
+
+    var cfg = config.loadFromFile(alloc, cli.config_path) catch |err| {
+        if (err == error.FileNotFound) {
+            std.debug.print("[ERROR] 配置文件不存在: {s}\n", .{cli.config_path});
+            printUsage();
+        }
         return err;
     };
     defer config.deinit(&cfg, alloc);
-
-    try config.applyArgsOverrides(alloc, &cfg, args);
 
     try log.init(alloc, cfg.debug);
     defer log.deinit();
 
     try runOnce(alloc, cfg);
+}
+
+fn printUsage() void {
+    std.debug.print(
+        "用法:\n" ++
+            "  aaa\n" ++
+            "  aaa <config-path>\n" ++
+            "  aaa --config <config-path>\n" ++
+            "  aaa -c <config-path>\n",
+        .{},
+    );
 }
 
 // ============================================================
@@ -62,6 +93,13 @@ fn runOnce(alloc: std.mem.Allocator, cfg: config.AppConfig) !void {
         .model = cfg.llm_model,
         .prompt_template = cfg.llm_prompt_template,
     });
+    api.configureBangumi(.{ .user_agent = cfg.bangumi_user_agent });
+
+    const checked_paths = try validateRuntimePaths(alloc, cfg);
+    defer {
+        alloc.free(checked_paths.base_abs);
+        alloc.free(checked_paths.anime_abs);
+    }
 
     const cwd = std.fs.cwd();
     _ = cwd.makePath("cache") catch {};
@@ -85,7 +123,7 @@ fn runOnce(alloc: std.mem.Allocator, cfg: config.AppConfig) !void {
     // 阶段 2：扫描目录 -> 构建 WorkItem 列表
     // -----------------------------
     log.print("[INFO] 正在扫描目录: {s}\n", .{cfg.base});
-    const top_folders = scan.readTopFolders(alloc, cfg.base) catch &[0][]const u8{};
+    const top_folders = try scan.readTopFolders(alloc, cfg.base);
     defer freeStringSlice(alloc, top_folders);
     if (top_folders.len == 0) {
         log.print("[ERROR] 目录下没有找到任何文件夹: {s}\n", .{cfg.base});
@@ -97,9 +135,9 @@ fn runOnce(alloc: std.mem.Allocator, cfg: config.AppConfig) !void {
     log.print("[INFO] 找到 {} 个处理单元（含季子目录拆分）\n", .{work_items.len});
 
     // -----------------------------
-    // 阶段 3：批量 LLM（尽力而为，失败不影响主流程）
+    // 阶段 3：按需 LLM（仅在 API/规则不确定时触发）
     // -----------------------------
-    var llm_name_map = tryBatchExtractLlmNames(alloc, work_items);
+    var llm_name_map = std.StringHashMap([]const u8).init(alloc);
     defer deinitLlmNameMap(alloc, &llm_name_map);
 
     // -----------------------------
@@ -153,30 +191,6 @@ fn freeWorkItems(alloc: std.mem.Allocator, work_items: []WorkItem) void {
     alloc.free(work_items);
 }
 
-// ============================================================
-// 阶段 3：LLM 批量（best-effort）
-// ============================================================
-
-/// 批量把 WorkItem key 交给 LLM 提取番剧名。
-///
-/// 失败时返回空 map（不中断主流程）。
-fn tryBatchExtractLlmNames(alloc: std.mem.Allocator, work_items: []const WorkItem) std.StringHashMap([]const u8) {
-    var llm_keys = std.ArrayList([]const u8).empty;
-    defer llm_keys.deinit(alloc);
-
-    for (work_items) |wi| {
-        llm_keys.append(alloc, wi.key) catch {};
-    }
-
-    log.print("[INFO] 正在批量请求 LLM 提取番剧名...\n", .{});
-    const map = api.llm.extractAnimeNamesWithLLM(alloc, llm_keys.items) catch blk: {
-        log.print("[WARN] 批量 LLM 提取失败，将仅使用规则/API 路径\n", .{});
-        break :blk std.StringHashMap([]const u8).init(alloc);
-    };
-    log.print("[INFO] LLM 批量提取完成：{} 条\n", .{map.count()});
-    return map;
-}
-
 /// 释放 LLM 批量返回的 HashMap（key/value 都由 alloc 分配）。
 fn deinitLlmNameMap(alloc: std.mem.Allocator, map: *std.StringHashMap([]const u8)) void {
     var it = map.iterator();
@@ -185,6 +199,32 @@ fn deinitLlmNameMap(alloc: std.mem.Allocator, map: *std.StringHashMap([]const u8
         alloc.free(entry.value_ptr.*);
     }
     map.deinit();
+}
+
+fn llmLookupLabel(wi: WorkItem) []const u8 {
+    if (std.mem.eql(u8, wi.input_rel, ".")) return wi.search_term;
+    return wi.input_rel;
+}
+
+fn getOrExtractLlmName(
+    alloc: std.mem.Allocator,
+    wi: WorkItem,
+    llm_name_map: *std.StringHashMap([]const u8),
+) !?[]const u8 {
+    if (llm_name_map.get(wi.key)) |cached| return cached;
+
+    const label = llmLookupLabel(wi);
+    const llm_name = try api.llm.extractAnimeNameWithLLM(alloc, label);
+    if (llm_name == null) return null;
+
+    const key = try alloc.dupe(u8, wi.key);
+    errdefer alloc.free(key);
+    llm_name_map.put(key, llm_name.?) catch {
+        alloc.free(key);
+        alloc.free(llm_name.?);
+        return error.OutOfMemory;
+    };
+    return llm_name.?;
 }
 
 // ============================================================
@@ -267,7 +307,7 @@ fn resolveSeasonForWorkItem(
 
         if (filter.needVerifySeason(wi.key, s.name)) {
             log.print("  [VERIFY] API结果可能不匹配，使用LLM验证...\n", .{});
-            if (llm_name_map.get(wi.key)) |llm_name| {
+            if (try getOrExtractLlmName(alloc, wi, llm_name_map)) |llm_name| {
                 log.print("  [LLM] LLM提取: {s}，与API对比: {s}\n", .{ llm_name, s.name });
 
                 if (!filter.namesRoughlyMatch(s.name, llm_name)) {
@@ -293,7 +333,7 @@ fn resolveSeasonForWorkItem(
     }
 
     log.print("  [WARN] 规则/API 提取失败，尝试使用 LLM 提取番剧名称...\n", .{});
-    if (llm_name_map.get(wi.key)) |llm_name| {
+    if (try getOrExtractLlmName(alloc, wi, llm_name_map)) |llm_name| {
         log.print("  [LLM] LLM 提取成功，重新调用 Bangumi API 查询: {s}\n", .{llm_name});
         const season_from_llm = api.getSeason(alloc, llm_name, cfg.use_cn) catch |err| blk2: {
             log.print("  [WARN] Bangumi API (LLM关键字) 调用失败: {s}\n", .{@errorName(err)});
@@ -486,6 +526,62 @@ fn linkAndRenameForWorkItem(
             }
         }
     }
+}
+
+const CheckedPaths = struct {
+    base_abs: []const u8,
+    anime_abs: []const u8,
+};
+
+fn validateRuntimePaths(alloc: std.mem.Allocator, cfg: config.AppConfig) !CheckedPaths {
+    const base_abs = try resolveAbsolutePath(alloc, cfg.base, true);
+    errdefer alloc.free(base_abs);
+    const anime_abs = try resolveAbsolutePath(alloc, cfg.anime, false);
+    errdefer alloc.free(anime_abs);
+
+    if (pathEquals(base_abs, anime_abs) or isPathNested(base_abs, anime_abs) or isPathNested(anime_abs, base_abs)) {
+        log.print("[ERROR] 输入目录与输出目录不能相同，也不能互相嵌套\n", .{});
+        log.print("[ERROR] 输入: {s}\n", .{base_abs});
+        log.print("[ERROR] 输出: {s}\n", .{anime_abs});
+        return error.InvalidPathConfiguration;
+    }
+
+    return .{ .base_abs = base_abs, .anime_abs = anime_abs };
+}
+
+fn resolveAbsolutePath(alloc: std.mem.Allocator, path: []const u8, must_exist: bool) ![]u8 {
+    const cwd = std.fs.cwd();
+    return cwd.realpathAlloc(alloc, path) catch |err| switch (err) {
+        error.FileNotFound => blk: {
+            if (must_exist) return err;
+            const cwd_path = try std.process.getCwdAlloc(alloc);
+            defer alloc.free(cwd_path);
+            break :blk try std.fs.path.resolve(alloc, &[_][]const u8{ cwd_path, path });
+        },
+        else => err,
+    };
+}
+
+fn pathEquals(a: []const u8, b: []const u8) bool {
+    if (builtin.os.tag == .windows) return std.ascii.eqlIgnoreCase(a, b);
+    return std.mem.eql(u8, a, b);
+}
+
+fn pathStartsWith(haystack: []const u8, needle: []const u8) bool {
+    if (needle.len > haystack.len) return false;
+    if (builtin.os.tag == .windows) return std.ascii.eqlIgnoreCase(haystack[0..needle.len], needle);
+    return std.mem.eql(u8, haystack[0..needle.len], needle);
+}
+
+fn isPathSeparator(c: u8) bool {
+    return c == '/' or c == '\\';
+}
+
+fn isPathNested(parent: []const u8, child: []const u8) bool {
+    if (!pathStartsWith(child, parent)) return false;
+    if (child.len == parent.len) return false;
+    if (isPathSeparator(parent[parent.len - 1])) return true;
+    return isPathSeparator(child[parent.len]);
 }
 
 /// 处理用户配置的“特典文件夹名列表”：

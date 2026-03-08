@@ -1,6 +1,19 @@
 const std = @import("std");
 const log = @import("io/log.zig");
 
+pub const BangumiOptions = struct {
+    user_agent: ?[]const u8 = null,
+};
+
+const default_user_agent = "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/120.0.0.0 Safari/537.36";
+var g_user_agent: ?[]const u8 = null;
+
+pub fn configureBangumi(opts: BangumiOptions) void {
+    if (opts.user_agent) |v| {
+        if (v.len > 0) g_user_agent = v;
+    }
+}
+
 /// 统一 API 模块入口：
 /// - 本文件：Bangumi API + LLM API
 ///
@@ -332,8 +345,6 @@ pub const EpisodeData = struct {
     data: []Episode,
 };
 
-const ua = "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/120.0.0.0 Safari/537.36";
-
 /// 构造 Bangumi v0 search/subjects 的 POST JSON body。
 ///
 /// 新 API 使用 POST JSON body，不再需要 URL 编码。
@@ -366,7 +377,7 @@ fn fetchPost(alloc: std.mem.Allocator, url: []const u8, body: []const u8) ![]u8 
         .location = .{ .url = url },
         .method = .POST,
         .headers = .{
-            .user_agent = .{ .override = ua },
+            .user_agent = .{ .override = g_user_agent orelse default_user_agent },
             .content_type = .{ .override = "application/json" },
         },
         .payload = body,
@@ -390,7 +401,7 @@ fn fetch(alloc: std.mem.Allocator, url: []const u8) ![]u8 {
     _ = try client.fetch(.{
         .location = .{ .url = url },
         .method = .GET,
-        .headers = .{ .user_agent = .{ .override = ua } },
+        .headers = .{ .user_agent = .{ .override = g_user_agent orelse default_user_agent } },
         .response_writer = &response_writer.writer,
     });
 

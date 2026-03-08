@@ -11,6 +11,7 @@
 - 匹配本地视频与字幕文件，生成统一的标准命名
 - 在目标目录以**硬链接**生成整理后的目录结构（不复制文件、节省空间）
 - 可选：在识别不确定时调用 OpenRouter（LLM）做辅助提示和校验
+- 自动保护输入/输出目录，避免相同路径或互相嵌套时误删源数据
 
 > 该项目已迁移到 Zig（推荐 Zig 0.15.2）。另有旧的 Nim 实现保存在 `nim` 分支。
 
@@ -40,36 +41,44 @@ zig build
 
 ## 使用方法
 
-支持两种运行方式：
+程序启动时默认读取当前目录下的 config.toml。也可以显式指定一个配置文件路径。
 
-1. 通过 Zig 直接运行：
-
-```powershell
-zig build run -- "D:\输入\番剧" "D:\输出\整理结果" 1 debug
-```
-
-2. 直接运行可执行文件：
+1. 直接运行当前目录下的 config.toml：
 
 ```powershell
-./zig-out/bin/aaa.exe "D:\输入\番剧" "D:\输出\整理结果" 1 debug
+.\zig-out\bin\aaa.exe
 ```
 
-### 参数说明（位置参数）
+2. 指定配置文件路径：
 
-1. `输入目录`：要整理的源目录（默认 `.`，会递归扫描子目录）
-2. `输出目录`：整理结果的目标目录（默认 `./anime`）
-3. `使用中文名(0/1)`：`1` 优先使用 Bangumi 的中文名，`0` 使用原名（默认 `1`）
+```powershell
+.\zig-out\bin\aaa.exe --config .\config.toml
+```
 
-### 额外开关
+3. 通过 Zig 直接运行并指定配置文件：
 
-- `debug`（或 `--debug` / `-d`）：启用时会把运行日志写入 `cache/logs/run_<timestamp>.log`
+```powershell
+zig build run -- --config .\config.toml
+```
 
-### 默认值总结
+也支持把配置文件路径作为唯一的位置参数传入：
 
-- 输入目录：`.`
-- 输出目录：`./anime`
-- 使用中文名：`1`
-- debug：关闭
+```powershell
+.\zig-out\bin\aaa.exe .\config.toml
+```
+
+### 配置项
+
+主要配置以 [config.toml](config.toml) 为准：
+
+- `[paths]`：输入目录与输出目录
+- `[options]`：是否使用中文名、是否写调试日志
+- `[filter]`：自定义清洗规则
+- `[specials]`：统一管理特典目录名
+- `[llm]`：OpenRouter 地址、模型、提示词模板
+- `[bangumi]`：Bangumi 请求头等网络配置
+
+说明：`[paths]` 里的相对路径现在会相对“配置文件所在目录”解析，不再依赖程序启动时的工作目录。
 
 ---
 
@@ -78,20 +87,18 @@ zig build run -- "D:\输入\番剧" "D:\输出\整理结果" 1 debug
 Windows：
 
 ```powershell
-# 普通运行
-.\aaa.exe "D:\input\anime" "D:\output\arranged" 1
+# 使用当前目录 config.toml
+.\aaa.exe
 
-# 启用 debug，会写日志
-.\aaa.exe "D:\input\anime" "D:\output\arranged" 1 debug
-
-# 省略第三个参数（使用默认中文名），但启用 debug
-.\aaa.exe "D:\input\anime" "D:\output\arranged" debug
+# 指定另一个配置文件
+.\aaa.exe --config D:\configs\aaa.toml
 ```
 
 Linux/macOS：
 
 ```bash
-./aaa "./input/anime" "./output/arranged" 1
+./aaa
+./aaa --config ./config.toml
 ```
 
 示例输入目录结构：
@@ -104,7 +111,6 @@ input_dir/
     AnimeB.S02/
         AnimeB - 01.mkv
         AnimeB - 02.mkv
-    SomeShow.S01.E01.mkv
 ```
 
 > 注意：程序使用**硬链接**生成输出文件，所以输入与输出需要位于同一文件系统。
