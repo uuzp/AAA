@@ -1,5 +1,5 @@
 const std = @import("std");
-const log = @import("io/log.zig");
+const log = @import("../io/log.zig");
 
 pub const BangumiOptions = struct {
     user_agent: ?[]const u8 = null,

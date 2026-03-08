@@ -1,11 +1,11 @@
 const std = @import("std");
 
-const api = @import("api.zig");
-const cache = @import("io/cache.zig");
-const config = @import("io/config.zig");
-const filter = @import("io/filter.zig");
-const log = @import("io/log.zig");
-const scan = @import("io/scan.zig");
+const api = @import("../services/api.zig");
+const cache = @import("../io/cache.zig");
+const config = @import("../io/config.zig");
+const filter = @import("../io/filter.zig");
+const log = @import("../io/log.zig");
+const scan = @import("../io/scan.zig");
 
 pub const WorkItem = scan.WorkItem;
 pub const LlmNameMap = std.StringHashMap([]const u8);
@@ -247,4 +247,115 @@ pub fn resolveSeasonForWorkItem(
         .failure = .llm_extract_failed,
         .used_llm = true,
     };
+}
+
+fn testConfig() config.AppConfig {
+    return .{
+        .base = ".",
+        .anime = "./anime",
+        .cache_dir = "./cache",
+        .log_dir = "./cache/logs",
+        .use_cn = true,
+        .debug = false,
+        .llm_url = "",
+        .llm_api_key = "",
+        .llm_model = "",
+        .llm_prompt_template = "",
+        .bangumi_user_agent = "",
+        .filter_custom_rules = &[_][]const u8{},
+        .special_folders = &[_][]const u8{},
+    };
+}
+
+fn makeWorkItem(alloc: std.mem.Allocator, search_term: []const u8) !WorkItem {
+    return .{
+        .key = try alloc.dupe(u8, "demo-key"),
+        .input_rel = try alloc.dupe(u8, "Demo/Input"),
+        .output_rel = try alloc.dupe(u8, "Demo/Output"),
+        .search_term = try alloc.dupe(u8, search_term),
+        .season_filter = null,
+        .treat_unmarked_as_s1 = false,
+        .series_hint = null,
+    };
+}
+
+fn deinitWorkItem(alloc: std.mem.Allocator, wi: *WorkItem) void {
+    alloc.free(wi.key);
+    alloc.free(wi.input_rel);
+    alloc.free(wi.output_rel);
+    alloc.free(wi.search_term);
+    if (wi.series_hint) |hint| alloc.free(hint);
+}
+
+test "RunSummary records resolver sources and failure buckets" {
+    var summary = RunSummary{};
+
+    summary.record(.{ .season = .{ .id = 1, .name = "A", .platform = "TV", .eps = 12, .score = 8.0 }, .source = .cache });
+    summary.record(.{ .season = .{ .id = 2, .name = "B", .platform = "TV", .eps = 12, .score = 8.1 }, .source = .api });
+    summary.record(.{ .season = .{ .id = 3, .name = "C", .platform = "TV", .eps = 12, .score = 8.2 }, .source = .api_llm_override });
+    summary.record(.{ .season = .{ .id = 4, .name = "D", .platform = "TV", .eps = 12, .score = 8.3 }, .source = .llm_fallback });
+    summary.record(.{ .failure = .empty_search_term });
+    summary.record(.{ .failure = .llm_extract_failed });
+    summary.record(.{ .failure = .unresolved });
+
+    try std.testing.expectEqual(@as(usize, 7), summary.total);
+    try std.testing.expectEqual(@as(usize, 4), summary.resolved);
+    try std.testing.expectEqual(@as(usize, 3), summary.skipped);
+    try std.testing.expectEqual(@as(usize, 1), summary.cache_hits);
+    try std.testing.expectEqual(@as(usize, 1), summary.api_hits);
+    try std.testing.expectEqual(@as(usize, 1), summary.api_llm_overrides);
+    try std.testing.expectEqual(@as(usize, 1), summary.llm_fallback_hits);
+    try std.testing.expectEqual(@as(usize, 1), summary.empty_search_term_skips);
+    try std.testing.expectEqual(@as(usize, 1), summary.llm_extract_failed_skips);
+    try std.testing.expectEqual(@as(usize, 1), summary.unresolved_skips);
+}
+
+test "resolveSeasonForWorkItem skips empty search term before any external lookup" {
+    const alloc = std.testing.allocator;
+
+    var cache_data = cache.CacheData.init(alloc);
+    defer cache_data.deinit(alloc);
+
+    var llm_name_map = LlmNameMap.init(alloc);
+    defer deinitLlmNameMap(alloc, &llm_name_map);
+
+    var wi = try makeWorkItem(alloc, "");
+    defer deinitWorkItem(alloc, &wi);
+
+    var result = try resolveSeasonForWorkItem(alloc, testConfig(), wi, &cache_data, &llm_name_map);
+    defer result.deinit(alloc);
+
+    try std.testing.expect(result.season == null);
+    try std.testing.expectEqual(ResolveFailure.empty_search_term, result.failure.?);
+    try std.testing.expectEqual(@as(usize, 0), cache_data.work_items.count());
+}
+
+test "resolveSeasonForWorkItem returns cached season without touching network" {
+    const alloc = std.testing.allocator;
+
+    var cache_data = cache.CacheData.init(alloc);
+    defer cache_data.deinit(alloc);
+
+    var llm_name_map = LlmNameMap.init(alloc);
+    defer deinitLlmNameMap(alloc, &llm_name_map);
+
+    var wi = try makeWorkItem(alloc, "Demo Search");
+    defer deinitWorkItem(alloc, &wi);
+
+    const key = try alloc.dupe(u8, wi.key);
+    try cache_data.work_items.put(key, .{
+        .source_rel = try alloc.dupe(u8, wi.input_rel),
+        .target_rel = try alloc.dupe(u8, wi.output_rel),
+        .search_term = try alloc.dupe(u8, wi.search_term),
+        .bangumi_season_id = 42,
+        .bangumi_season_name = try alloc.dupe(u8, "缓存命中番剧"),
+    });
+
+    var result = try resolveSeasonForWorkItem(alloc, testConfig(), wi, &cache_data, &llm_name_map);
+    defer result.deinit(alloc);
+
+    try std.testing.expect(result.season != null);
+    try std.testing.expectEqual(ResolveSource.cache, result.source.?);
+    try std.testing.expectEqual(@as(i32, 42), result.season.?.id);
+    try std.testing.expectEqualStrings("缓存命中番剧", result.season.?.name);
 }

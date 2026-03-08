@@ -1,6 +1,6 @@
 const std = @import("std");
 
-const api = @import("../api.zig");
+const api = @import("../services/api.zig");
 const scan = @import("scan.zig");
 
 pub const model = @import("cache/model.zig");

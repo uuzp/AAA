@@ -28,4 +28,18 @@ pub fn build(b: *std.Build) void {
 
     const run_step = b.step("run", "Run the app");
     run_step.dependOn(&run_cmd.step);
+
+    const test_module = b.createModule(.{
+        .root_source_file = b.path("src/main.zig"),
+        .target = target,
+        .optimize = optimize,
+    });
+
+    const test_exe = b.addTest(.{
+        .root_module = test_module,
+    });
+
+    const test_run = b.addRunArtifact(test_exe);
+    const test_step = b.step("test", "Run all tests");
+    test_step.dependOn(&test_run.step);
 }

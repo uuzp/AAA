@@ -1,11 +1,11 @@
 const std = @import("std");
 const testing = std.testing;
 
-const api = @import("api.zig");
-const cache = @import("io/cache.zig");
-const rename_ops = @import("io/rename.zig");
-const scan = @import("io/scan.zig");
-const util = @import("io/util.zig");
+const api = @import("../services/api.zig");
+const cache = @import("../io/cache.zig");
+const rename_ops = @import("../io/rename.zig");
+const scan = @import("../io/scan.zig");
+const util = @import("../io/util.zig");
 
 fn appendEpisode(list: *api.EpisodeList, alloc: std.mem.Allocator, sort: f64, name: []const u8) !void {
     try list.append(alloc, .{
