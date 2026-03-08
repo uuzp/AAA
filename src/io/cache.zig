@@ -68,9 +68,9 @@ pub const WorkItemCacheEntry = struct {
     }
 };
 
-/// YAML 缓存根对象。
+/// 缓存根对象。
 pub const YamlCache = struct {
-    /// cache.yaml 的 schema 版本。
+    /// cache 文件的 schema 版本。
     ///
     /// 规则：
     /// - 读取时若版本高于当前实现支持的版本，返回 UnsupportedCacheVersion
@@ -81,7 +81,7 @@ pub const YamlCache = struct {
     work_items: std.StringHashMap(WorkItemCacheEntry),
     seasons: std.StringHashMap(CachedSeasonInfo),
 
-    /// 创建空的 YAML cache 容器。
+    /// 创建空的 cache 容器。
     pub fn init(alloc: std.mem.Allocator) YamlCache {
         return .{
             .version = current_cache_version,
@@ -92,7 +92,7 @@ pub const YamlCache = struct {
         };
     }
 
-    /// 释放 YAML cache 内所有 owned 字符串与集合。
+    /// 释放 cache 内所有 owned 字符串与集合。
     pub fn deinit(self: *YamlCache, alloc: std.mem.Allocator) void {
         if (self.source_root.len > 0) alloc.free(self.source_root);
         if (self.target_root.len > 0) alloc.free(self.target_root);
@@ -113,7 +113,9 @@ pub const YamlCache = struct {
     }
 };
 
-/// 当前代码支持写出的 cache.yaml schema 版本。
+pub const CacheData = YamlCache;
+
+/// 当前代码支持写出的 cache schema 版本。
 ///
 /// v2：修复 episodes 解析逻辑后，旧缓存可能混入特典(type=1)导致 E01/E02 名称被覆盖；
 ///     主流程会对旧版本缓存优先刷新 episodes 并写回新版本。
@@ -865,6 +867,356 @@ pub fn buildTempSeasonInfoForRename(
     };
 }
 
+fn jsonValueAsString(v: std.json.Value) ?[]const u8 {
+    return switch (v) {
+        .string => |s| s,
+        else => null,
+    };
+}
+
+fn jsonValueAsI32(v: std.json.Value) ?i32 {
+    return switch (v) {
+        .integer => |i| @intCast(i),
+        .float => |f| @intFromFloat(f),
+        .number_string => |s| std.fmt.parseInt(i32, s, 10) catch null,
+        else => null,
+    };
+}
+
+fn jsonValueAsU32(v: std.json.Value) ?u32 {
+    return switch (v) {
+        .integer => |i| @intCast(i),
+        .float => |f| @intFromFloat(f),
+        .number_string => |s| std.fmt.parseInt(u32, s, 10) catch null,
+        else => null,
+    };
+}
+
+fn jsonValueAsF64(v: std.json.Value) ?f64 {
+    return switch (v) {
+        .float => |f| f,
+        .integer => |i| @floatFromInt(i),
+        .number_string => |s| std.fmt.parseFloat(f64, s) catch null,
+        else => null,
+    };
+}
+
+fn sortedStringKeys(comptime V: type, alloc: std.mem.Allocator, map: *const std.StringHashMap(V)) !std.ArrayList([]const u8) {
+    var keys = std.ArrayList([]const u8).empty;
+    errdefer keys.deinit(alloc);
+
+    var it = map.iterator();
+    while (it.next()) |entry| try keys.append(alloc, entry.key_ptr.*);
+
+    std.sort.block([]const u8, keys.items, {}, struct {
+        fn less(_: void, a: []const u8, b: []const u8) bool {
+            return std.mem.lessThan(u8, a, b);
+        }
+    }.less);
+    return keys;
+}
+
+fn writeJsonCache(jw: *std.json.Stringify, cache: *CacheData) !void {
+    try jw.beginObject();
+
+    cache.version = current_cache_version;
+
+    try jw.objectField("version");
+    try jw.write(cache.version);
+    try jw.objectField("source_root");
+    try jw.write(cache.source_root);
+    try jw.objectField("target_root");
+    try jw.write(cache.target_root);
+
+    try jw.objectField("work_items");
+    try jw.beginObject();
+    var wi_keys = try sortedStringKeys(WorkItemCacheEntry, std.heap.page_allocator, &cache.work_items);
+    defer wi_keys.deinit(std.heap.page_allocator);
+    for (wi_keys.items) |key| {
+        const entry = cache.work_items.get(key) orelse continue;
+        try jw.objectField(key);
+        try jw.beginObject();
+        try jw.objectField("source_rel");
+        try jw.write(entry.source_rel);
+        try jw.objectField("target_rel");
+        try jw.write(entry.target_rel);
+        try jw.objectField("search_term");
+        try jw.write(entry.search_term);
+        try jw.objectField("bangumi_season_id");
+        try jw.write(entry.bangumi_season_id);
+        try jw.objectField("bangumi_season_name");
+        try jw.write(entry.bangumi_season_name);
+        try jw.endObject();
+    }
+    try jw.endObject();
+
+    try jw.objectField("seasons");
+    try jw.beginObject();
+    var season_keys = try sortedStringKeys(CachedSeasonInfo, std.heap.page_allocator, &cache.seasons);
+    defer season_keys.deinit(std.heap.page_allocator);
+    for (season_keys.items) |season_key| {
+        const season = cache.seasons.get(season_key) orelse continue;
+        try jw.objectField(season_key);
+        try jw.beginObject();
+        try jw.objectField("bangumi_season_id");
+        try jw.write(season.bangumi_season_id);
+        try jw.objectField("bangumi_season_name");
+        try jw.write(season.bangumi_season_name);
+        try jw.objectField("total_bangumi_episodes");
+        try jw.write(season.total_bangumi_episodes);
+        try jw.objectField("episodes");
+        try jw.beginObject();
+
+        var episode_keys = try sortedStringKeys(CachedEpisodeInfo, std.heap.page_allocator, &season.episodes);
+        defer episode_keys.deinit(std.heap.page_allocator);
+        for (episode_keys.items) |episode_key| {
+            const episode = season.episodes.get(episode_key) orelse continue;
+            try jw.objectField(episode_key);
+            try jw.beginObject();
+            try jw.objectField("bangumi_sort");
+            try jw.write(episode.bangumi_sort);
+            try jw.objectField("bangumi_name");
+            try jw.write(episode.bangumi_name);
+            try jw.objectField("video_src");
+            if (episode.video_src) |v| try jw.write(v) else try jw.write(null);
+            try jw.objectField("video_dst");
+            if (episode.video_dst) |v| try jw.write(v) else try jw.write(null);
+            try jw.objectField("subtitles");
+            try jw.beginObject();
+
+            var subtitle_keys = try sortedStringKeys([]const u8, std.heap.page_allocator, &episode.subtitles);
+            defer subtitle_keys.deinit(std.heap.page_allocator);
+            for (subtitle_keys.items) |subtitle_key| {
+                const subtitle_val = episode.subtitles.get(subtitle_key) orelse continue;
+                try jw.objectField(subtitle_key);
+                try jw.write(subtitle_val);
+            }
+
+            try jw.endObject();
+            try jw.endObject();
+        }
+
+        try jw.endObject();
+        try jw.endObject();
+    }
+    try jw.endObject();
+
+    try jw.endObject();
+}
+
+fn atomicReplaceFile(path: []const u8, data: []const u8) !void {
+    const cwd = std.fs.cwd();
+    if (std.fs.path.dirname(path)) |dirp| _ = cwd.makePath(dirp) catch {};
+
+    const temp_path = try std.fmt.allocPrint(std.heap.page_allocator, "{s}.tmp", .{path});
+    defer std.heap.page_allocator.free(temp_path);
+    errdefer cwd.deleteFile(temp_path) catch {};
+
+    var file = try cwd.createFile(temp_path, .{ .truncate = true });
+    defer file.close();
+    try file.writeAll(data);
+
+    cwd.rename(temp_path, path) catch {
+        cwd.deleteFile(path) catch {};
+        try cwd.rename(temp_path, path);
+    };
+}
+
+pub fn saveCache(path: []const u8, cache: *CacheData) !void {
+    var out = std.ArrayList(u8).empty;
+    defer out.deinit(std.heap.page_allocator);
+
+    var writer = std.Io.Writer.Allocating.init(std.heap.page_allocator);
+    defer writer.deinit();
+
+    var jw = std.json.Stringify{ .writer = &writer.writer, .options = .{ .whitespace = .indent_2 } };
+    try writeJsonCache(&jw, cache);
+
+    const data = try writer.toOwnedSlice();
+    defer std.heap.page_allocator.free(data);
+
+    try atomicReplaceFile(path, data);
+}
+
+fn parseWorkItemsFromJson(alloc: std.mem.Allocator, cache: *CacheData, work_items_v: std.json.Value) !void {
+    const work_items = switch (work_items_v) {
+        .object => |o| o,
+        else => return,
+    };
+
+    var it = work_items.iterator();
+    while (it.next()) |entry| {
+        const obj = switch (entry.value_ptr.*) {
+            .object => |o| o,
+            else => continue,
+        };
+
+        const key = try alloc.dupe(u8, entry.key_ptr.*);
+        errdefer alloc.free(key);
+
+        const item = WorkItemCacheEntry{
+            .source_rel = try alloc.dupe(u8, jsonValueAsString(obj.get("source_rel") orelse .null) orelse ""),
+            .target_rel = try alloc.dupe(u8, jsonValueAsString(obj.get("target_rel") orelse .null) orelse ""),
+            .search_term = try alloc.dupe(u8, jsonValueAsString(obj.get("search_term") orelse .null) orelse ""),
+            .bangumi_season_id = jsonValueAsI32(obj.get("bangumi_season_id") orelse .null) orelse 0,
+            .bangumi_season_name = try alloc.dupe(u8, jsonValueAsString(obj.get("bangumi_season_name") orelse .null) orelse ""),
+        };
+        errdefer {
+            var temp = item;
+            temp.deinit(alloc);
+        }
+
+        try cache.work_items.put(key, item);
+    }
+}
+
+fn parseSubtitlesFromJson(alloc: std.mem.Allocator, subtitles: *std.StringHashMap([]const u8), subtitles_v: std.json.Value) !void {
+    const subtitle_obj = switch (subtitles_v) {
+        .object => |o| o,
+        else => return,
+    };
+
+    var it = subtitle_obj.iterator();
+    while (it.next()) |entry| {
+        const key = try alloc.dupe(u8, entry.key_ptr.*);
+        errdefer alloc.free(key);
+        const value = try alloc.dupe(u8, jsonValueAsString(entry.value_ptr.*) orelse "");
+        errdefer alloc.free(value);
+        try subtitles.put(key, value);
+    }
+}
+
+fn parseSeasonsFromJson(alloc: std.mem.Allocator, cache: *CacheData, seasons_v: std.json.Value) !void {
+    const seasons = switch (seasons_v) {
+        .object => |o| o,
+        else => return,
+    };
+
+    var season_it = seasons.iterator();
+    while (season_it.next()) |season_entry| {
+        const season_obj = switch (season_entry.value_ptr.*) {
+            .object => |o| o,
+            else => continue,
+        };
+
+        var season = CachedSeasonInfo{
+            .bangumi_season_id = jsonValueAsI32(season_obj.get("bangumi_season_id") orelse .null) orelse 0,
+            .bangumi_season_name = try alloc.dupe(u8, jsonValueAsString(season_obj.get("bangumi_season_name") orelse .null) orelse ""),
+            .total_bangumi_episodes = jsonValueAsI32(season_obj.get("total_bangumi_episodes") orelse .null) orelse 0,
+            .episodes = std.StringHashMap(CachedEpisodeInfo).init(alloc),
+        };
+        errdefer season.deinit(alloc);
+
+        if (season_obj.get("episodes")) |episodes_v| {
+            const episodes = switch (episodes_v) {
+                .object => |o| o,
+                else => continue,
+            };
+            var episode_it = episodes.iterator();
+            while (episode_it.next()) |episode_entry| {
+                const episode_obj = switch (episode_entry.value_ptr.*) {
+                    .object => |o| o,
+                    else => continue,
+                };
+
+                var episode = CachedEpisodeInfo{
+                    .bangumi_sort = jsonValueAsF64(episode_obj.get("bangumi_sort") orelse .null) orelse 0,
+                    .bangumi_name = try alloc.dupe(u8, jsonValueAsString(episode_obj.get("bangumi_name") orelse .null) orelse ""),
+                    .video_src = null,
+                    .video_dst = null,
+                    .subtitles = std.StringHashMap([]const u8).init(alloc),
+                };
+                errdefer episode.deinit(alloc);
+
+                if (episode_obj.get("video_src")) |video_src_v| {
+                    if (video_src_v != .null) episode.video_src = try alloc.dupe(u8, jsonValueAsString(video_src_v) orelse "");
+                }
+                if (episode_obj.get("video_dst")) |video_dst_v| {
+                    if (video_dst_v != .null) episode.video_dst = try alloc.dupe(u8, jsonValueAsString(video_dst_v) orelse "");
+                }
+                if (episode_obj.get("subtitles")) |subtitles_v| {
+                    try parseSubtitlesFromJson(alloc, &episode.subtitles, subtitles_v);
+                }
+
+                const episode_key = try alloc.dupe(u8, episode_entry.key_ptr.*);
+                errdefer alloc.free(episode_key);
+                try season.episodes.put(episode_key, episode);
+            }
+        }
+
+        const season_key = try alloc.dupe(u8, season_entry.key_ptr.*);
+        errdefer alloc.free(season_key);
+        try cache.seasons.put(season_key, season);
+    }
+}
+
+fn parseJsonCache(alloc: std.mem.Allocator, data: []const u8) !CacheData {
+    var cache = CacheData.init(alloc);
+    errdefer cache.deinit(alloc);
+
+    if (data.len == 0) return cache;
+
+    var parsed = try std.json.parseFromSlice(std.json.Value, alloc, data, .{});
+    defer parsed.deinit();
+
+    const root = switch (parsed.value) {
+        .object => |o| o,
+        else => return error.InvalidCacheFile,
+    };
+
+    if (root.get("version")) |version_v| {
+        const version = jsonValueAsU32(version_v) orelse return error.InvalidCacheVersion;
+        if (version > current_cache_version) return error.UnsupportedCacheVersion;
+        cache.version = if (version == 0) current_cache_version else version;
+    }
+    if (root.get("source_root")) |src_v| {
+        cache.source_root = try alloc.dupe(u8, jsonValueAsString(src_v) orelse "");
+    }
+    if (root.get("target_root")) |dst_v| {
+        cache.target_root = try alloc.dupe(u8, jsonValueAsString(dst_v) orelse "");
+    }
+    if (root.get("work_items")) |work_items_v| try parseWorkItemsFromJson(alloc, &cache, work_items_v);
+    if (root.get("seasons")) |seasons_v| try parseSeasonsFromJson(alloc, &cache, seasons_v);
+
+    return cache;
+}
+
+fn legacyYamlPathFor(path: []const u8) ?[]u8 {
+    if (!std.mem.endsWith(u8, path, ".json")) return null;
+    const prefix = path[0 .. path.len - ".json".len];
+    return std.fmt.allocPrint(std.heap.page_allocator, "{s}.yaml", .{prefix}) catch null;
+}
+
+pub fn loadCache(alloc: std.mem.Allocator, path: []const u8) !CacheData {
+    const file = std.fs.cwd().openFile(path, .{}) catch |err| {
+        if (err != error.FileNotFound) return err;
+
+        const legacy_path_opt = legacyYamlPathFor(path);
+        defer if (legacy_path_opt) |legacy_path| std.heap.page_allocator.free(legacy_path);
+        if (legacy_path_opt) |legacy_path| {
+            return loadLegacyYamlCache(alloc, legacy_path) catch |legacy_err| {
+                if (legacy_err == error.FileNotFound) return CacheData.init(alloc);
+                return legacy_err;
+            };
+        }
+        return CacheData.init(alloc);
+    };
+    defer file.close();
+
+    const data = try file.readToEndAlloc(alloc, 1 << 22);
+    defer alloc.free(data);
+
+    return try parseJsonCache(alloc, data);
+}
+
+pub fn saveYamlCache(path: []const u8, cache: *YamlCache) !void {
+    try saveCache(path, cache);
+}
+
+pub fn loadYamlCache(alloc: std.mem.Allocator, path: []const u8) !YamlCache {
+    return try loadCache(alloc, path);
+}
+
 const yaml = struct {
     /// 生成 YAML 双引号字符串（对反斜杠、引号和换行做转义）。
     fn quoted(alloc: std.mem.Allocator, s: []const u8) ![]u8 {
@@ -925,8 +1277,10 @@ const yaml = struct {
     }
 };
 
-/// 将内存中的 YamlCache 序列化并写入到 path（覆盖写）。
-pub fn saveYamlCache(path: []const u8, cache: *YamlCache) !void {
+/// 旧版 YAML cache 写入实现。
+///
+/// 仅保留作兼容参考；当前主路径已经迁移到 JSON。
+fn saveLegacyYamlCache(path: []const u8, cache: *YamlCache) !void {
     var file = try std.fs.cwd().createFile(path, .{ .truncate = true });
     defer file.close();
 
@@ -1068,11 +1422,11 @@ pub fn saveYamlCache(path: []const u8, cache: *YamlCache) !void {
     try wr.flush();
 }
 
-/// 从 path 读取并解析 YAML cache。
+/// 从 path 读取并解析旧版 YAML cache。
 ///
 /// - 文件不存在时返回空 cache（不报错）
 /// - 返回的所有字符串与集合均使用 alloc 分配，需调用 `YamlCache.deinit`
-pub fn loadYamlCache(alloc: std.mem.Allocator, path: []const u8) !YamlCache {
+fn loadLegacyYamlCache(alloc: std.mem.Allocator, path: []const u8) !YamlCache {
     var cache = YamlCache.init(alloc);
     errdefer cache.deinit(alloc);
 

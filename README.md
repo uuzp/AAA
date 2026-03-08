@@ -84,7 +84,7 @@ zig build run -- --config .\config.toml
 ### 运行产物
 
 - 输出目录会在 `[paths].anime` 下生成整理后的番剧目录结构
-- 缓存文件会写到 `[runtime].cache_dir/cache.yaml`
+- 缓存文件会写到 `[runtime].cache_dir/cache.json`
 - 当 `[options].debug = true` 时，运行日志会写到 `[runtime].log_dir/run_<timestamp>.log`
 
 ### 输入约定

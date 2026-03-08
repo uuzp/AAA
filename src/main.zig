@@ -8,6 +8,7 @@ const filter = @import("io/filter.zig");
 const scan = @import("io/scan.zig");
 const link_ops = @import("io/link.zig");
 const rename_ops = @import("io/rename.zig");
+const resolver = @import("resolver.zig");
 const util = @import("io/util.zig");
 const builtin = @import("builtin");
 
@@ -103,22 +104,22 @@ fn runOnce(alloc: std.mem.Allocator, cfg: config.AppConfig) !void {
     _ = cwd.makePath(cfg.cache_dir) catch {};
     _ = cwd.makePath(cfg.log_dir) catch {};
 
-    const yaml_cache_file = try yamlCacheFilePath(alloc, cfg);
-    defer alloc.free(yaml_cache_file);
+    const cache_file = try cacheFilePath(alloc, cfg);
+    defer alloc.free(cache_file);
 
     // -----------------------------
-    // 阶段 1：加载/创建 YAML 缓存
+    // 阶段 1：加载/创建缓存
     // -----------------------------
     log.print("[INFO] 正在加载缓存...\n", .{});
-    var yaml_cache = cache.loadYamlCache(alloc, yaml_cache_file) catch blk: {
-        log.print("[WARN] YAML 缓存不存在或加载失败，将创建新缓存\n", .{});
-        break :blk cache.YamlCache.init(alloc);
+    var cache_data = cache.loadCache(alloc, cache_file) catch blk: {
+        log.print("[WARN] 缓存不存在或加载失败，将创建新缓存\n", .{});
+        break :blk cache.CacheData.init(alloc);
     };
-    defer yaml_cache.deinit(alloc);
+    defer cache_data.deinit(alloc);
 
     // 当前运行路径写回缓存顶层（用于跨机器/换盘符时定位）
-    try syncCacheRoots(alloc, cfg, &yaml_cache);
-    log.print("[INFO] 缓存加载完成 (WorkItems: {} 条, Seasons: {} 条)\n", .{ yaml_cache.work_items.count(), yaml_cache.seasons.count() });
+    try syncCacheRoots(alloc, cfg, &cache_data);
+    log.print("[INFO] 缓存加载完成 (WorkItems: {} 条, Seasons: {} 条)\n", .{ cache_data.work_items.count(), cache_data.seasons.count() });
 
     // -----------------------------
     // 阶段 2：扫描目录 -> 构建 WorkItem 列表
@@ -138,8 +139,8 @@ fn runOnce(alloc: std.mem.Allocator, cfg: config.AppConfig) !void {
     // -----------------------------
     // 阶段 3：按需 LLM（仅在 API/规则不确定时触发）
     // -----------------------------
-    var llm_name_map = std.StringHashMap([]const u8).init(alloc);
-    defer deinitLlmNameMap(alloc, &llm_name_map);
+    var llm_name_map = resolver.LlmNameMap.init(alloc);
+    defer resolver.deinitLlmNameMap(alloc, &llm_name_map);
 
     // -----------------------------
     // 阶段 4：逐个 WorkItem（API/episodes/local scan/cache 更新）
@@ -147,16 +148,16 @@ fn runOnce(alloc: std.mem.Allocator, cfg: config.AppConfig) !void {
     log.print("\n[INFO] 开始处理文件夹...\n", .{});
     for (work_items, 0..) |wi, idx| {
         log.print("\n[{}/{}] 处理: {s}\n", .{ idx + 1, work_items.len, wi.key });
-        try processOneWorkItem(alloc, cfg, wi, &yaml_cache, &llm_name_map);
+        try processOneWorkItem(alloc, cfg, wi, &cache_data, &llm_name_map);
     }
 
     // -----------------------------
     // 阶段 5：写回缓存 + 链接/重命名输出
     // -----------------------------
-    try cache.saveYamlCache(yaml_cache_file, &yaml_cache);
+    try cache.saveCache(cache_file, &cache_data);
     _ = cwd.makePath(cfg.anime) catch {};
     for (work_items) |wi| {
-        try linkAndRenameForWorkItem(alloc, cfg, wi, &yaml_cache);
+        try linkAndRenameForWorkItem(alloc, cfg, wi, &cache_data);
     }
 }
 
@@ -164,18 +165,18 @@ fn runOnce(alloc: std.mem.Allocator, cfg: config.AppConfig) !void {
 // 工具函数：基础内存/结构释放
 // ============================================================
 
-/// 将本次运行的输入/输出根目录写回 YAML 缓存头部。
+/// 将本次运行的输入/输出根目录写回缓存头部。
 ///
-/// 目的：让 cache.yaml 自带来源/目标根路径，便于跨机器/换盘符时定位。
-fn syncCacheRoots(alloc: std.mem.Allocator, cfg: config.AppConfig, yaml_cache: *cache.YamlCache) !void {
-    if (yaml_cache.source_root.len > 0) alloc.free(yaml_cache.source_root);
-    if (yaml_cache.target_root.len > 0) alloc.free(yaml_cache.target_root);
-    yaml_cache.source_root = try alloc.dupe(u8, cfg.base);
-    yaml_cache.target_root = try alloc.dupe(u8, cfg.anime);
+/// 目的：让 cache.json 自带来源/目标根路径，便于跨机器/换盘符时定位。
+fn syncCacheRoots(alloc: std.mem.Allocator, cfg: config.AppConfig, cache_data: *cache.CacheData) !void {
+    if (cache_data.source_root.len > 0) alloc.free(cache_data.source_root);
+    if (cache_data.target_root.len > 0) alloc.free(cache_data.target_root);
+    cache_data.source_root = try alloc.dupe(u8, cfg.base);
+    cache_data.target_root = try alloc.dupe(u8, cfg.anime);
 }
 
-fn yamlCacheFilePath(alloc: std.mem.Allocator, cfg: config.AppConfig) ![]u8 {
-    return try std.fs.path.join(alloc, &[_][]const u8{ cfg.cache_dir, "cache.yaml" });
+fn cacheFilePath(alloc: std.mem.Allocator, cfg: config.AppConfig) ![]u8 {
+    return try std.fs.path.join(alloc, &[_][]const u8{ cfg.cache_dir, "cache.json" });
 }
 
 /// 释放 `[]const []const u8`：先 free 每个字符串，再 free 容器。
@@ -196,166 +197,9 @@ fn freeWorkItems(alloc: std.mem.Allocator, work_items: []WorkItem) void {
     alloc.free(work_items);
 }
 
-/// 释放 LLM 批量返回的 HashMap（key/value 都由 alloc 分配）。
-fn deinitLlmNameMap(alloc: std.mem.Allocator, map: *std.StringHashMap([]const u8)) void {
-    var it = map.iterator();
-    while (it.next()) |entry| {
-        alloc.free(entry.key_ptr.*);
-        alloc.free(entry.value_ptr.*);
-    }
-    map.deinit();
-}
-
-fn llmLookupLabel(wi: WorkItem) []const u8 {
-    if (std.mem.eql(u8, wi.input_rel, ".")) return wi.search_term;
-    return wi.input_rel;
-}
-
-fn getOrExtractLlmName(
-    alloc: std.mem.Allocator,
-    wi: WorkItem,
-    llm_name_map: *std.StringHashMap([]const u8),
-) !?[]const u8 {
-    if (llm_name_map.get(wi.key)) |cached| return cached;
-
-    const label = llmLookupLabel(wi);
-    const llm_name = try api.llm.extractAnimeNameWithLLM(alloc, label);
-    if (llm_name == null) return null;
-
-    const key = try alloc.dupe(u8, wi.key);
-    errdefer alloc.free(key);
-    llm_name_map.put(key, llm_name.?) catch {
-        alloc.free(key);
-        alloc.free(llm_name.?);
-        return error.OutOfMemory;
-    };
-    return llm_name.?;
-}
-
 // ============================================================
 // 阶段 4：Bangumi/episodes 解析 + cache 更新
 // ============================================================
-
-/// 更新 `yaml_cache.work_items`：写入来源/目标/查询词与最终 Bangumi 结果。
-fn upsertWorkItemCacheEntry(
-    alloc: std.mem.Allocator,
-    yaml_cache: *cache.YamlCache,
-    wi: WorkItem,
-    bangumi_id: i32,
-    bangumi_name: []const u8,
-) !void {
-    if (yaml_cache.work_items.getPtr(wi.key)) |old| {
-        old.deinit(alloc);
-        old.* = .{
-            .source_rel = try alloc.dupe(u8, wi.input_rel),
-            .target_rel = try alloc.dupe(u8, wi.output_rel),
-            .search_term = try alloc.dupe(u8, wi.search_term),
-            .bangumi_season_id = bangumi_id,
-            .bangumi_season_name = try alloc.dupe(u8, bangumi_name),
-        };
-        return;
-    }
-
-    const key = try alloc.dupe(u8, wi.key);
-    try yaml_cache.work_items.put(key, .{
-        .source_rel = try alloc.dupe(u8, wi.input_rel),
-        .target_rel = try alloc.dupe(u8, wi.output_rel),
-        .search_term = try alloc.dupe(u8, wi.search_term),
-        .bangumi_season_id = bangumi_id,
-        .bangumi_season_name = try alloc.dupe(u8, bangumi_name),
-    });
-}
-
-/// 从 WorkItem 缓存条目构造一个 `api.Season`。
-///
-/// 注意：这里会为 name/platform 分配内存，调用方必须 `api.deinitSeason`。
-fn seasonFromCacheEntry(alloc: std.mem.Allocator, entry: cache.WorkItemCacheEntry) !api.Season {
-    return .{
-        .id = entry.bangumi_season_id,
-        .name = try alloc.dupe(u8, entry.bangumi_season_name),
-        .platform = try alloc.dupe(u8, "Unknown"),
-        .eps = 0,
-        .score = 0.0,
-    };
-}
-
-/// 根据 WorkItem 获取最终应使用的 Season（优先缓存，其次 API，再用 LLM 回退/校验）。
-///
-/// - 若返回非空，Season 内部字符串由 alloc 分配，调用方必须 `api.deinitSeason`。
-/// - 会在确定最终 Season 后写回 `yaml_cache.work_items`。
-fn resolveSeasonForWorkItem(
-    alloc: std.mem.Allocator,
-    cfg: config.AppConfig,
-    wi: WorkItem,
-    yaml_cache: *cache.YamlCache,
-    llm_name_map: *std.StringHashMap([]const u8),
-) !?api.Season {
-    if (yaml_cache.work_items.get(wi.key)) |entry| {
-        log.print("  [CACHE] 从 YAML 缓存获取: ID={}, 名称={s}\n", .{ entry.bangumi_season_id, entry.bangumi_season_name });
-        return try seasonFromCacheEntry(alloc, entry);
-    }
-
-    log.print("  [INFO] 查询关键词: {s}\n", .{wi.search_term});
-    if (wi.search_term.len == 0) {
-        log.print("  [WARN] 无法提取动画名称，跳过: {s}\n", .{wi.key});
-        return null;
-    }
-
-    log.print("  [INFO] 正在调用 Bangumi API 查询: {s}\n", .{wi.search_term});
-    const season_from_api = api.getSeason(alloc, wi.search_term, cfg.use_cn) catch |err| blk: {
-        log.print("  [WARN] Bangumi API 调用失败: {s}\n", .{@errorName(err)});
-        break :blk null;
-    };
-
-    if (season_from_api) |s| {
-        log.print("  [SUCCESS] API 返回: ID={}, 名称={s}\n", .{ s.id, s.name });
-
-        if (filter.needVerifySeason(wi.key, s.name)) {
-            log.print("  [VERIFY] API结果可能不匹配，使用LLM验证...\n", .{});
-            if (try getOrExtractLlmName(alloc, wi, llm_name_map)) |llm_name| {
-                log.print("  [LLM] LLM提取: {s}，与API对比: {s}\n", .{ llm_name, s.name });
-
-                if (!filter.namesRoughlyMatch(s.name, llm_name)) {
-                    log.print("  [LLM] LLM与API不一致，使用LLM重新查询...\n", .{});
-                    const season_from_llm = api.getSeason(alloc, llm_name, cfg.use_cn) catch |err| blk_llm: {
-                        log.print("  [WARN] Bangumi API (LLM关键字) 调用失败: {s}\n", .{@errorName(err)});
-                        break :blk_llm null;
-                    };
-                    if (season_from_llm) |ls| {
-                        log.print("  [LLM] 采用LLM结果: ID={}, 名称={s}\n", .{ ls.id, ls.name });
-                        api.deinitSeason(alloc, s);
-                        try upsertWorkItemCacheEntry(alloc, yaml_cache, wi, ls.id, ls.name);
-                        return ls;
-                    }
-                }
-            } else {
-                log.print("  [VERIFY] LLM提取失败，保留API结果\n", .{});
-            }
-        }
-
-        try upsertWorkItemCacheEntry(alloc, yaml_cache, wi, s.id, s.name);
-        return s;
-    }
-
-    log.print("  [WARN] 规则/API 提取失败，尝试使用 LLM 提取番剧名称...\n", .{});
-    if (try getOrExtractLlmName(alloc, wi, llm_name_map)) |llm_name| {
-        log.print("  [LLM] LLM 提取成功，重新调用 Bangumi API 查询: {s}\n", .{llm_name});
-        const season_from_llm = api.getSeason(alloc, llm_name, cfg.use_cn) catch |err| blk2: {
-            log.print("  [WARN] Bangumi API (LLM关键字) 调用失败: {s}\n", .{@errorName(err)});
-            break :blk2 null;
-        };
-        if (season_from_llm) |ls| {
-            log.print("  [SUCCESS] LLM 辅助成功！API 返回: ID={}, 名称={s}\n", .{ ls.id, ls.name });
-            try upsertWorkItemCacheEntry(alloc, yaml_cache, wi, ls.id, ls.name);
-            return ls;
-        }
-        log.print("  [ERROR] LLM 辅助后 API 仍未返回结果，跳过: {s}\n", .{wi.key});
-        return null;
-    }
-
-    log.print("  [ERROR] LLM 提取失败，跳过: {s}\n", .{wi.key});
-    return null;
-}
 
 /// 获取番剧的 episodes 列表：优先使用缓存（若存在），否则请求 Bangumi。
 ///
@@ -363,7 +207,7 @@ fn resolveSeasonForWorkItem(
 fn loadEpisodeList(
     alloc: std.mem.Allocator,
     cfg: config.AppConfig,
-    yaml_cache: *cache.YamlCache,
+    cache_data: *cache.CacheData,
     season_id: i32,
     used_cached_eps: *bool,
 ) !std.ArrayList(api.Episode) {
@@ -375,7 +219,7 @@ fn loadEpisodeList(
 
     // 兼容旧版本 cache：优先拉取最新 episodes（避免旧缓存混入特典导致 E01/E02 名称错误）。
     // 如果网络/接口失败，再回退使用缓存。
-    const prefer_refresh = yaml_cache.version < 2;
+    const prefer_refresh = cache_data.version < 2;
 
     const eps_opt = api.getEpisodes(alloc, season_id, cfg.use_cn) catch |err| blk_api: {
         if (!prefer_refresh) return err;
@@ -387,7 +231,7 @@ fn loadEpisodeList(
         return episode_list;
     }
 
-    if (yaml_cache.seasons.get(season_id_str)) |cached| {
+    if (cache_data.seasons.get(season_id_str)) |cached| {
         if (cached.episodes.count() > 0) {
             var it = cached.episodes.iterator();
             while (it.next()) |ep_entry| {
@@ -418,17 +262,17 @@ fn processOneWorkItem(
     alloc: std.mem.Allocator,
     cfg: config.AppConfig,
     wi: WorkItem,
-    yaml_cache: *cache.YamlCache,
-    llm_name_map: *std.StringHashMap([]const u8),
+    cache_data: *cache.CacheData,
+    llm_name_map: *resolver.LlmNameMap,
 ) !void {
     var used_cached_eps: bool = false;
 
-    const season_opt = try resolveSeasonForWorkItem(alloc, cfg, wi, yaml_cache, llm_name_map);
+    const season_opt = try resolver.resolveSeasonForWorkItem(alloc, cfg, wi, cache_data, llm_name_map);
     if (season_opt == null) return;
     const season = season_opt.?;
     defer api.deinitSeason(alloc, season);
 
-    var episode_list = try loadEpisodeList(alloc, cfg, yaml_cache, season.id, &used_cached_eps);
+    var episode_list = try loadEpisodeList(alloc, cfg, cache_data, season.id, &used_cached_eps);
     defer api.deinitEpisodeList(alloc, &episode_list);
 
     var local_files = try scan.scanLocalFiles(
@@ -456,7 +300,7 @@ fn processOneWorkItem(
         }
     }
 
-    try cache.updateCache(alloc, &yaml_cache.seasons, season, episode_list, local_files.items, videoExts[0..], subtitleExts[0..]);
+    try cache.updateCache(alloc, &cache_data.seasons, season, episode_list, local_files.items, videoExts[0..], subtitleExts[0..]);
 }
 
 // ============================================================
@@ -468,7 +312,7 @@ fn linkAndRenameForWorkItem(
     alloc: std.mem.Allocator,
     cfg: config.AppConfig,
     wi: WorkItem,
-    yaml_cache: *cache.YamlCache,
+    cache_data: *cache.CacheData,
 ) !void {
     const source_dir = try std.fs.path.join(alloc, &[_][]const u8{ cfg.base, wi.input_rel });
     defer alloc.free(source_dir);
@@ -484,10 +328,10 @@ fn linkAndRenameForWorkItem(
         return;
     };
 
-    const wi_entry = yaml_cache.work_items.get(wi.key) orelse return;
+    const wi_entry = cache_data.work_items.get(wi.key) orelse return;
     var id_buf: [32]u8 = undefined;
     const id_str = try std.fmt.bufPrint(&id_buf, "{d}", .{wi_entry.bangumi_season_id});
-    const info = yaml_cache.seasons.get(id_str) orelse return;
+    const info = cache_data.seasons.get(id_str) orelse return;
 
     rename_ops.renameFilesBasedOnCache(alloc, target_dir, info) catch |err| {
         log.print("  [WARN] 重命名文件失败: {}\n", .{err});
