@@ -10,6 +10,74 @@ const scan = @import("io/scan.zig");
 pub const WorkItem = scan.WorkItem;
 pub const LlmNameMap = std.StringHashMap([]const u8);
 
+pub const ResolveSource = enum {
+    cache,
+    api,
+    api_llm_override,
+    llm_fallback,
+};
+
+pub const ResolveFailure = enum {
+    empty_search_term,
+    llm_extract_failed,
+    unresolved,
+};
+
+pub const ResolveResult = struct {
+    season: ?api.Season = null,
+    source: ?ResolveSource = null,
+    failure: ?ResolveFailure = null,
+    used_llm: bool = false,
+    cache_updated: bool = false,
+
+    pub fn deinit(self: *ResolveResult, alloc: std.mem.Allocator) void {
+        if (self.season) |season| {
+            api.deinitSeason(alloc, season);
+            self.season = null;
+        }
+    }
+};
+
+pub const RunSummary = struct {
+    total: usize = 0,
+    resolved: usize = 0,
+    skipped: usize = 0,
+    cache_hits: usize = 0,
+    api_hits: usize = 0,
+    api_llm_overrides: usize = 0,
+    llm_fallback_hits: usize = 0,
+    empty_search_term_skips: usize = 0,
+    llm_extract_failed_skips: usize = 0,
+    unresolved_skips: usize = 0,
+
+    pub fn record(self: *RunSummary, result: ResolveResult) void {
+        self.total += 1;
+        if (result.season != null) {
+            self.resolved += 1;
+            switch (result.source.?) {
+                .cache => self.cache_hits += 1,
+                .api => self.api_hits += 1,
+                .api_llm_override => self.api_llm_overrides += 1,
+                .llm_fallback => self.llm_fallback_hits += 1,
+            }
+            return;
+        }
+
+        self.skipped += 1;
+        switch (result.failure orelse .unresolved) {
+            .empty_search_term => self.empty_search_term_skips += 1,
+            .llm_extract_failed => self.llm_extract_failed_skips += 1,
+            .unresolved => self.unresolved_skips += 1,
+        }
+    }
+
+    pub fn print(self: RunSummary) void {
+        log.print("\n[SUMMARY] 条目总数: {}，成功解析: {}，跳过: {}\n", .{ self.total, self.resolved, self.skipped });
+        log.print("[SUMMARY] 解析来源: cache={}，api={}，api+llm纠偏={}，llm兜底={}\n", .{ self.cache_hits, self.api_hits, self.api_llm_overrides, self.llm_fallback_hits });
+        log.print("[SUMMARY] 跳过原因: 空查询={}，LLM提取失败={}，其他未命中={}\n", .{ self.empty_search_term_skips, self.llm_extract_failed_skips, self.unresolved_skips });
+    }
+};
+
 pub fn deinitLlmNameMap(alloc: std.mem.Allocator, map: *LlmNameMap) void {
     var it = map.iterator();
     while (it.next()) |entry| {
@@ -90,16 +158,19 @@ pub fn resolveSeasonForWorkItem(
     wi: WorkItem,
     cache_data: *cache.CacheData,
     llm_name_map: *LlmNameMap,
-) !?api.Season {
+) !ResolveResult {
     if (cache_data.work_items.get(wi.key)) |entry| {
         log.print("  [CACHE] 从缓存获取: ID={}, 名称={s}\n", .{ entry.bangumi_season_id, entry.bangumi_season_name });
-        return try seasonFromCacheEntry(alloc, entry);
+        return .{
+            .season = try seasonFromCacheEntry(alloc, entry),
+            .source = .cache,
+        };
     }
 
     log.print("  [INFO] 查询关键词: {s}\n", .{wi.search_term});
     if (wi.search_term.len == 0) {
         log.print("  [WARN] 无法提取动画名称，跳过: {s}\n", .{wi.key});
-        return null;
+        return .{ .failure = .empty_search_term };
     }
 
     log.print("  [INFO] 正在调用 Bangumi API 查询: {s}\n", .{wi.search_term});
@@ -126,7 +197,12 @@ pub fn resolveSeasonForWorkItem(
                         log.print("  [LLM] 采用LLM结果: ID={}, 名称={s}\n", .{ ls.id, ls.name });
                         api.deinitSeason(alloc, s);
                         try upsertWorkItemCacheEntry(alloc, cache_data, wi, ls.id, ls.name);
-                        return ls;
+                        return .{
+                            .season = ls,
+                            .source = .api_llm_override,
+                            .used_llm = true,
+                            .cache_updated = true,
+                        };
                     }
                 }
             } else {
@@ -135,7 +211,11 @@ pub fn resolveSeasonForWorkItem(
         }
 
         try upsertWorkItemCacheEntry(alloc, cache_data, wi, s.id, s.name);
-        return s;
+        return .{
+            .season = s,
+            .source = .api,
+            .cache_updated = true,
+        };
     }
 
     log.print("  [WARN] 规则/API 提取失败，尝试使用 LLM 提取番剧名称...\n", .{});
@@ -148,12 +228,23 @@ pub fn resolveSeasonForWorkItem(
         if (season_from_llm) |ls| {
             log.print("  [SUCCESS] LLM 辅助成功！API 返回: ID={}, 名称={s}\n", .{ ls.id, ls.name });
             try upsertWorkItemCacheEntry(alloc, cache_data, wi, ls.id, ls.name);
-            return ls;
+            return .{
+                .season = ls,
+                .source = .llm_fallback,
+                .used_llm = true,
+                .cache_updated = true,
+            };
         }
         log.print("  [ERROR] LLM 辅助后 API 仍未返回结果，跳过: {s}\n", .{wi.key});
-        return null;
+        return .{
+            .failure = .unresolved,
+            .used_llm = true,
+        };
     }
 
     log.print("  [ERROR] LLM 提取失败，跳过: {s}\n", .{wi.key});
-    return null;
+    return .{
+        .failure = .llm_extract_failed,
+        .used_llm = true,
+    };
 }

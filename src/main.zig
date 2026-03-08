@@ -141,6 +141,7 @@ fn runOnce(alloc: std.mem.Allocator, cfg: config.AppConfig) !void {
     // -----------------------------
     var llm_name_map = resolver.LlmNameMap.init(alloc);
     defer resolver.deinitLlmNameMap(alloc, &llm_name_map);
+    var resolve_summary = resolver.RunSummary{};
 
     // -----------------------------
     // 阶段 4：逐个 WorkItem（API/episodes/local scan/cache 更新）
@@ -148,8 +149,9 @@ fn runOnce(alloc: std.mem.Allocator, cfg: config.AppConfig) !void {
     log.print("\n[INFO] 开始处理文件夹...\n", .{});
     for (work_items, 0..) |wi, idx| {
         log.print("\n[{}/{}] 处理: {s}\n", .{ idx + 1, work_items.len, wi.key });
-        try processOneWorkItem(alloc, cfg, wi, &cache_data, &llm_name_map);
+        try processOneWorkItem(alloc, cfg, wi, &cache_data, &llm_name_map, &resolve_summary);
     }
+    resolve_summary.print();
 
     // -----------------------------
     // 阶段 5：写回缓存 + 链接/重命名输出
@@ -264,13 +266,16 @@ fn processOneWorkItem(
     wi: WorkItem,
     cache_data: *cache.CacheData,
     llm_name_map: *resolver.LlmNameMap,
+    resolve_summary: *resolver.RunSummary,
 ) !void {
     var used_cached_eps: bool = false;
 
-    const season_opt = try resolver.resolveSeasonForWorkItem(alloc, cfg, wi, cache_data, llm_name_map);
-    if (season_opt == null) return;
-    const season = season_opt.?;
-    defer api.deinitSeason(alloc, season);
+    var resolve_result = try resolver.resolveSeasonForWorkItem(alloc, cfg, wi, cache_data, llm_name_map);
+    defer resolve_result.deinit(alloc);
+    resolve_summary.record(resolve_result);
+
+    if (resolve_result.season == null) return;
+    const season = resolve_result.season.?;
 
     var episode_list = try loadEpisodeList(alloc, cfg, cache_data, season.id, &used_cached_eps);
     defer api.deinitEpisodeList(alloc, &episode_list);
