@@ -6,23 +6,25 @@ const std = @import("std");
 ///
 /// 约定：
 /// - `enabled=false` 时仍会输出到 stderr（std.debug.print），但不会写文件
-/// - `init` 会在 cache/logs 下创建一次运行日志文件
+/// - `init` 会在指定日志目录下创建一次运行日志文件
 pub var file: ?std.fs.File = null;
 pub var enabled: bool = false;
 
 /// 初始化日志模块。
 ///
 /// - enabled_=false：只输出控制台，不写文件
-/// - enabled_=true：创建 `cache/logs/run_<timestamp>.log` 并写入头部
-pub fn init(alloc: std.mem.Allocator, enabled_: bool) !void {
+/// - enabled_=true：创建 `log_dir/run_<timestamp>.log` 并写入头部
+pub fn init(alloc: std.mem.Allocator, enabled_: bool, log_dir: []const u8) !void {
     enabled = enabled_;
     if (!enabled) return;
 
     const cwd = std.fs.cwd();
-    _ = cwd.makePath("cache") catch {};
-    _ = cwd.makePath("cache/logs") catch {};
+    _ = cwd.makePath(log_dir) catch {};
 
-    const path = try std.fmt.allocPrint(alloc, "cache/logs/run_{d}.log", .{std.time.timestamp()});
+    const filename = try std.fmt.allocPrint(alloc, "run_{d}.log", .{std.time.timestamp()});
+    defer alloc.free(filename);
+
+    const path = try std.fs.path.join(alloc, &[_][]const u8{ log_dir, filename });
     defer alloc.free(path);
 
     file = try cwd.createFile(path, .{ .truncate = true });

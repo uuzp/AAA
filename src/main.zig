@@ -13,8 +13,6 @@ const builtin = @import("builtin");
 
 const WorkItem = scan.WorkItem;
 
-const yamlCacheFile = "cache/cache.yaml";
-
 /// 默认视频/字幕扩展名列表（集中定义，避免各处重复/不一致）。
 const videoExts = util.default_video_exts;
 const subtitleExts = util.default_subtitle_exts;
@@ -57,7 +55,7 @@ pub fn main() !void {
     };
     defer config.deinit(&cfg, alloc);
 
-    try log.init(alloc, cfg.debug);
+    try log.init(alloc, cfg.debug, cfg.log_dir);
     defer log.deinit();
 
     try runOnce(alloc, cfg);
@@ -102,14 +100,17 @@ fn runOnce(alloc: std.mem.Allocator, cfg: config.AppConfig) !void {
     }
 
     const cwd = std.fs.cwd();
-    _ = cwd.makePath("cache") catch {};
-    _ = cwd.makePath("cache/logs") catch {};
+    _ = cwd.makePath(cfg.cache_dir) catch {};
+    _ = cwd.makePath(cfg.log_dir) catch {};
+
+    const yaml_cache_file = try yamlCacheFilePath(alloc, cfg);
+    defer alloc.free(yaml_cache_file);
 
     // -----------------------------
     // 阶段 1：加载/创建 YAML 缓存
     // -----------------------------
     log.print("[INFO] 正在加载缓存...\n", .{});
-    var yaml_cache = cache.loadYamlCache(alloc, yamlCacheFile) catch blk: {
+    var yaml_cache = cache.loadYamlCache(alloc, yaml_cache_file) catch blk: {
         log.print("[WARN] YAML 缓存不存在或加载失败，将创建新缓存\n", .{});
         break :blk cache.YamlCache.init(alloc);
     };
@@ -152,7 +153,7 @@ fn runOnce(alloc: std.mem.Allocator, cfg: config.AppConfig) !void {
     // -----------------------------
     // 阶段 5：写回缓存 + 链接/重命名输出
     // -----------------------------
-    try cache.saveYamlCache(yamlCacheFile, &yaml_cache);
+    try cache.saveYamlCache(yaml_cache_file, &yaml_cache);
     _ = cwd.makePath(cfg.anime) catch {};
     for (work_items) |wi| {
         try linkAndRenameForWorkItem(alloc, cfg, wi, &yaml_cache);
@@ -171,6 +172,10 @@ fn syncCacheRoots(alloc: std.mem.Allocator, cfg: config.AppConfig, yaml_cache: *
     if (yaml_cache.target_root.len > 0) alloc.free(yaml_cache.target_root);
     yaml_cache.source_root = try alloc.dupe(u8, cfg.base);
     yaml_cache.target_root = try alloc.dupe(u8, cfg.anime);
+}
+
+fn yamlCacheFilePath(alloc: std.mem.Allocator, cfg: config.AppConfig) ![]u8 {
+    return try std.fs.path.join(alloc, &[_][]const u8{ cfg.cache_dir, "cache.yaml" });
 }
 
 /// 释放 `[]const []const u8`：先 free 每个字符串，再 free 容器。

@@ -5,6 +5,8 @@ const std = @import("std");
 pub const AppConfig = struct {
     base: []const u8, // 源目录
     anime: []const u8, // 输出目录
+    cache_dir: []const u8, // 缓存目录
+    log_dir: []const u8, // 日志目录
     use_cn: bool, // 是否优先使用中文名
     debug: bool, // 是否写入调试日志
     llm_url: []const u8, // LLM API地址
@@ -18,6 +20,8 @@ pub const AppConfig = struct {
 
 const DEFAULT_BASE = ".";
 const DEFAULT_ANIME = "./anime";
+const DEFAULT_CACHE_DIR = "./cache";
+const DEFAULT_LOG_DIR = "./cache/logs";
 const DEFAULT_LLM_URL = "https://openrouter.ai/api/v1/chat/completions";
 const DEFAULT_LLM_MODEL = "arcee-ai/trinity-mini:free";
 const DEFAULT_BANGUMI_UA = "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36";
@@ -176,6 +180,8 @@ fn getDefault(alloc: std.mem.Allocator) !AppConfig {
     return AppConfig{
         .base = try alloc.dupe(u8, DEFAULT_BASE),
         .anime = try alloc.dupe(u8, DEFAULT_ANIME),
+        .cache_dir = try alloc.dupe(u8, DEFAULT_CACHE_DIR),
+        .log_dir = try alloc.dupe(u8, DEFAULT_LOG_DIR),
         .use_cn = true,
         .debug = false,
         .llm_url = try alloc.dupe(u8, DEFAULT_LLM_URL),
@@ -226,6 +232,8 @@ pub fn parseCliOptions(args: []const [:0]const u8) !CliOptions {
 pub fn deinit(cfg: *AppConfig, alloc: std.mem.Allocator) void {
     alloc.free(cfg.base);
     alloc.free(cfg.anime);
+    alloc.free(cfg.cache_dir);
+    alloc.free(cfg.log_dir);
     alloc.free(cfg.llm_url);
     alloc.free(cfg.llm_api_key);
     alloc.free(cfg.llm_model);
@@ -290,6 +298,8 @@ fn replaceOwnedStringArray(alloc: std.mem.Allocator, dst: *[]const []const u8, s
 fn resolvePathsRelativeToConfig(alloc: std.mem.Allocator, config_path: []const u8, cfg: *AppConfig) !void {
     try resolveOwnedPathField(alloc, config_path, &cfg.base);
     try resolveOwnedPathField(alloc, config_path, &cfg.anime);
+    try resolveOwnedPathField(alloc, config_path, &cfg.cache_dir);
+    try resolveOwnedPathField(alloc, config_path, &cfg.log_dir);
 }
 
 fn resolveOwnedPathField(alloc: std.mem.Allocator, config_path: []const u8, field: *[]const u8) !void {
@@ -305,6 +315,7 @@ fn resolveOwnedPathField(alloc: std.mem.Allocator, config_path: []const u8, fiel
 ///
 /// 支持的 section/key：
 /// - [paths] base/anime
+/// - [runtime] cache_dir/log_dir
 /// - [options] use_cn/debug
 /// - [llm] url/api_key/model/prompt_template
 /// - [bangumi] user_agent
@@ -325,6 +336,14 @@ fn applyTomlKeyValue(
             if (value == .string) try replaceOwnedString(alloc, &cfg.base, value.string);
         } else if (std.mem.eql(u8, key, "anime")) {
             if (value == .string) try replaceOwnedString(alloc, &cfg.anime, value.string);
+        }
+        return;
+    }
+    if (std.mem.eql(u8, section, "runtime")) {
+        if (std.mem.eql(u8, key, "cache_dir")) {
+            if (value == .string) try replaceOwnedString(alloc, &cfg.cache_dir, value.string);
+        } else if (std.mem.eql(u8, key, "log_dir")) {
+            if (value == .string) try replaceOwnedString(alloc, &cfg.log_dir, value.string);
         }
         return;
     }
