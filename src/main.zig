@@ -29,6 +29,11 @@ pub fn main(init: std.process.Init) !void {
     const alloc = init.gpa;
     const args = try init.minimal.args.toSlice(init.arena.allocator());
 
+    if (args.len == 2 and (std.mem.eql(u8, args[1], "--version") or std.mem.eql(u8, args[1], "-V"))) {
+        try std.Io.File.stdout().writeStreamingAll(init.io, "AAA " ++ @import("version.zig").string ++ "\n");
+        return;
+    }
+
     const cli = config.parseCliOptions(args) catch |err| switch (err) {
         error.ShowUsage => {
             printUsage();
@@ -70,6 +75,9 @@ pub fn main(init: std.process.Init) !void {
 
     var cfg = config.loadFromFile(init.io, alloc, cli.config_path, init.environ_map.get("OPENROUTER_API_KEY") orelse "") catch |err| blk: {
         if (cli.web and err == error.FileNotFound and std.mem.eql(u8, cli.config_path, config.default_config_path)) break :blk try config.defaultConfig(alloc);
+        if (err == error.InvalidToml or err == error.InvalidPathConfiguration) {
+            std.debug.print("[ERROR] 请检查配置文件 {s}。路径不能留空或重复，Windows 示例：base = 'D:\\Anime' 或 base = \"D:/Anime\"。\n", .{cli.config_path});
+        }
         if (err == error.FileNotFound) {
             std.debug.print("[ERROR] 配置文件不存在: {s}\n", .{cli.config_path});
             printUsage();
@@ -79,7 +87,7 @@ pub fn main(init: std.process.Init) !void {
     defer config.deinit(&cfg, alloc);
 
     cli.applyRuntime(&cfg);
-    if (cli.web) return @import("web/server.zig").serve(init.io, alloc, &cfg, cli.port orelse 8788);
+    if (cli.web) return @import("web/server.zig").serve(init.io, alloc, &cfg, cli.port orelse 8788, cli.config_path);
     if (cli.overrides_path) |path| {
         cfg.overrides = @import("io/overrides.zig").load(init.io, alloc, path) catch |err| {
             std.debug.print("[ERROR] 无法加载纠错文件: {s} ({s})\n", .{ path, @errorName(err) });
@@ -102,6 +110,7 @@ fn printUsage() void {
             "      --rematch           重新搜索番剧，不沿用自动匹配的条目 ID\n" ++
             "      --offline           只用本地缓存，不访问 Bangumi 和 OpenRouter\n" ++
             "      --export-overrides  预览并新建可编辑的纠错 JSON，不覆盖已有文件\n" ++
+            "  -V, --version           显示版本号\n" ++
             "  -h, --help              显示帮助\n",
         .{},
     );

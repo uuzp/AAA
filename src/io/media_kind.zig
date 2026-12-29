@@ -93,6 +93,12 @@ pub fn isSpecial(text: []const u8) bool {
 }
 
 pub fn isBonus(text: []const u8) bool {
+    // 独立的「预告」及「次回予告」可直接带编号。避开「预告犯」等片名。
+    for ([_][]const u8{ "预告", "預告", "予告" }) |marker| {
+        const pos = std.mem.findLast(u8, text, marker) orelse continue;
+        const tail = text[pos + marker.len ..];
+        if (tail.len == 0 or tail[0] < 128 or std.mem.startsWith(u8, tail, "】") or std.mem.startsWith(u8, tail, "【")) return true;
+    }
     return containsMarker(text, &.{
         "NCOP",       "NCED", "OP", "ED", "PV", "CM", "MENU", "trailer", "teaser",
         "creditless",
@@ -102,6 +108,13 @@ pub fn isBonus(text: []const u8) bool {
         "預告片",
         "予告編",
     });
+}
+
+test "Chinese and Japanese previews stay out of regular episode matching" {
+    for ([_][]const u8{ "Show 预告 01.mkv", "Show 第2话預告.ass", "Show [次回予告] 03.mp4", "Show 【下集预告】.mkv" }) |path| {
+        try std.testing.expect(isBonus(path));
+    }
+    try std.testing.expect(!isBonus("预告犯 E01.mkv"));
 }
 
 test "media kind markers respect word boundaries and keep the original title and season" {

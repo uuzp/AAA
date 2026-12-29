@@ -195,7 +195,7 @@ pub fn serve(io: Io, gpa: Allocator, port: u16, ctx: anytype) !void {
     var workers = Workers(@TypeOf(ctx)){ .io = io, .gpa = gpa, .port = listener.socket.address.getPort(), .ctx = ctx };
     var group: Io.Group = .init;
     defer group.cancel(io);
-    std.debug.print("[WEB] http://127.0.0.1:{d}/  (Ctrl+C 退出)\n", .{workers.port});
+    std.debug.print("[WEB] http://127.0.0.1:{d}/  (Ctrl+C to stop)\n", .{workers.port});
     while (true) {
         const stream = listener.accept(io) catch |err| switch (err) {
             error.ConnectionAborted => continue,

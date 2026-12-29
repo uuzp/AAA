@@ -1,0 +1,11 @@
+# Zig build outputs
+zig-out/
+.zig-cache/
+
+# App runtime cache/logs
+/cache/
+/config.toml
+/overrides.json
+/dist/
+/input/
+/anime/

@@ -43,6 +43,7 @@ items: std.ArrayList(Item) = .empty,
 output: link.Summary = .{ .defer_writes = true, .collect = true },
 data: ?cache.CacheData = null,
 cache_path: []const u8 = "",
+cache_snapshot: ?cache.store.Snapshot = null,
 base: []const u8,
 anime: []const u8,
 offline: bool,
@@ -79,7 +80,7 @@ fn relative(root: []const u8, path: []const u8) ![]const u8 {
     return error.InvalidOutputPath;
 }
 
-pub fn capture(self: *Review, wi: scan.WorkItem, result: resolver.ResolveResult, first: usize, regular: ?cache.CachedSeasonInfo, special: ?cache.CachedSeasonInfo) !void {
+pub fn capture(self: *Review, wi: scan.WorkItem, result: resolver.ResolveResult, first: usize, regular: ?cache.CachedSeasonInfo, special: ?cache.CachedSeasonInfo, special_folders: []const []const u8) !void {
     const a = self.arena.allocator();
     const input = try Dir.path.join(a, &.{ self.base, wi.input_rel });
     var episodes: std.ArrayList(Episode) = .empty;
@@ -106,7 +107,7 @@ pub fn capture(self: *Review, wi: scan.WorkItem, result: resolver.ResolveResult,
             .dest = try portable(a, try relative(self.anime, entry.dest)),
             .status = entry.status,
             .episode = if (ep) |match| match.number else null,
-            .special = if (ep) |match| match.special else false,
+            .special = if (ep) |match| match.special else scan.inSpecialFolder(rel, special_folders),
         };
     }
     std.mem.sort(Episode, episodes.items, {}, Episode.less);

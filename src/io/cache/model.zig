@@ -104,11 +104,7 @@ pub const CacheData = struct {
         if (self.source_root.len > 0) alloc.free(self.source_root);
         if (self.target_root.len > 0) alloc.free(self.target_root);
 
-        var wi_it = self.work_items.iterator();
-        while (wi_it.next()) |entry| {
-            alloc.free(entry.key_ptr.*);
-            entry.value_ptr.deinit(alloc);
-        }
+        self.clearWorkItems(alloc);
         self.work_items.deinit();
 
         var s_it = self.seasons.iterator();
@@ -117,6 +113,16 @@ pub const CacheData = struct {
             entry.value_ptr.deinit(alloc);
         }
         self.seasons.deinit();
+    }
+
+    /// Folder keys are local to a library. Bangumi metadata is keyed by ID and can survive a move.
+    pub fn clearWorkItems(self: *CacheData, alloc: std.mem.Allocator) void {
+        var wi_it = self.work_items.iterator();
+        while (wi_it.next()) |entry| {
+            alloc.free(entry.key_ptr.*);
+            entry.value_ptr.deinit(alloc);
+        }
+        self.work_items.clearRetainingCapacity();
     }
 };
 

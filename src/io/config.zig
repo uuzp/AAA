@@ -29,7 +29,7 @@ const DEFAULT_CACHE_DIR = "./cache";
 const DEFAULT_LOG_DIR = "./cache/logs";
 const DEFAULT_LLM_URL = "https://openrouter.ai/api/v1/chat/completions";
 const DEFAULT_LLM_MODEL = "arcee-ai/trinity-mini:free";
-const DEFAULT_BANGUMI_UA = "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36";
+const DEFAULT_BANGUMI_UA = @import("../version.zig").user_agent;
 const DEFAULT_PROMPT_TEMPLATE =
     \\根据以下文件夹名称，识别动画名称并返回JSON格式：
     \\文件夹名：{s}
@@ -57,6 +57,26 @@ pub const CliOptions = struct {
 
 pub const default_config_path = "config.toml";
 
+const PathKey = enum { base, anime, cache_dir, log_dir };
+
+fn bareName(name: []const u8) []const u8 {
+    if (name.len >= 2 and (name[0] == '"' or name[0] == '\'') and name[name.len - 1] == name[0])
+        return name[1 .. name.len - 1];
+    return name;
+}
+
+fn pathKey(section: []const u8, key: []const u8) ?PathKey {
+    const dot = if (section.len == 0) std.mem.findScalar(u8, key, '.') else null;
+    const table = if (dot) |i| std.mem.trimEnd(u8, key[0..i], &std.ascii.whitespace) else section;
+    const name = if (dot) |i| std.mem.trimStart(u8, key[i + 1 ..], &std.ascii.whitespace) else key;
+    const field = std.meta.stringToEnum(PathKey, bareName(name)) orelse return null;
+    const expected: []const u8 = switch (field) {
+        .base, .anime => "paths",
+        .cache_dir, .log_dir => "runtime",
+    };
+    return if (std.mem.eql(u8, bareName(table), expected)) field else null;
+}
+
 /// 从config.toml加载配置
 pub fn loadFromFile(io: std.Io, alloc: std.mem.Allocator, path: []const u8, env_key: []const u8) !AppConfig {
     var cfg = try getDefault(alloc, env_key);
@@ -66,6 +86,7 @@ pub fn loadFromFile(io: std.Io, alloc: std.mem.Allocator, path: []const u8, env_
     defer alloc.free(data);
 
     var section: []const u8 = "";
+    var seen_paths: std.EnumSet(PathKey) = .empty;
     var it = std.mem.splitScalar(u8, if (std.mem.startsWith(u8, data, "\xef\xbb\xbf")) data[3..] else data, '\n');
 
     var pending_multiline_key: ?[]const u8 = null;
@@ -123,10 +144,29 @@ pub fn loadFromFile(io: std.Io, alloc: std.mem.Allocator, path: []const u8, env_
             continue;
         }
 
-        const eq_idx = std.mem.findScalar(u8, line, '=') orelse continue;
+        const eq_idx = std.mem.findScalar(u8, line, '=') orelse {
+            if (std.mem.eql(u8, bareName(section), "paths") or std.mem.eql(u8, bareName(section), "runtime")) return error.InvalidToml;
+            continue;
+        };
         const key = std.mem.trim(u8, line[0..eq_idx], &std.ascii.whitespace);
         var value_src = std.mem.trim(u8, line[eq_idx + 1 ..], &std.ascii.whitespace);
         if (key.len == 0) continue;
+
+        // 路径直接决定写入位置。解析失败时不能悄悄使用默认值或丢掉反斜杠。
+        if (pathKey(section, key)) |field| {
+            if (seen_paths.contains(field)) return error.InvalidToml;
+            seen_paths.insert(field);
+            const dest = switch (field) {
+                .base => &cfg.base,
+                .anime => &cfg.anime,
+                .cache_dir => &cfg.cache_dir,
+                .log_dir => &cfg.log_dir,
+            };
+            const value = try parseTomlStringOwned(alloc, value_src, .path);
+            alloc.free(dest.*);
+            dest.* = value;
+            continue;
+        }
 
         // """ 多行字符串
         if (std.mem.startsWith(u8, value_src, "\"\"\"")) {
@@ -158,7 +198,7 @@ pub fn loadFromFile(io: std.Io, alloc: std.mem.Allocator, path: []const u8, env_
         }
 
         if (value_src.len > 0 and value_src[0] == '"') {
-            const owned = try parseTomlStringOwned(alloc, value_src);
+            const owned = try parseTomlStringOwned(alloc, value_src, .other);
             defer alloc.free(owned);
             try applyTomlKeyValue(alloc, &cfg, section, key, .{ .string = owned });
             continue;
@@ -172,7 +212,6 @@ pub fn loadFromFile(io: std.Io, alloc: std.mem.Allocator, path: []const u8, env_
     }
 
     if (pending_array_key != null or pending_multiline_key != null) return error.InvalidToml;
-    if (cfg.base.len == 0 or cfg.anime.len == 0) return error.InvalidPathConfiguration;
     for (cfg.special_folders) |name| {
         if (name.len == 0 or std.mem.eql(u8, name, ".") or std.mem.eql(u8, name, "..") or
             std.mem.findAny(u8, name, "/\\:\x00") != null) return error.InvalidSpecialFolder;
@@ -310,22 +349,22 @@ const TomlValue = union(enum) {
 
 /// 去掉 TOML 行尾注释（支持字符串内的 `#` 不被当作注释）。
 fn stripTomlComments(line: []const u8) []const u8 {
-    var in_string = false;
+    var quote: u8 = 0;
     var escape = false;
     for (line, 0..) |c, i| {
         if (escape) {
             escape = false;
             continue;
         }
-        if (in_string and c == '\\') {
+        if (quote == '"' and c == '\\') {
             escape = true;
             continue;
         }
-        if (c == '"') {
-            in_string = !in_string;
-            continue;
-        }
-        if (!in_string and c == '#') return line[0..i];
+        if (quote != 0) {
+            if (c == quote) quote = 0;
+        } else if (c == '"' or c == '\'') {
+            quote = c;
+        } else if (c == '#') return line[0..i];
     }
     return line;
 }
@@ -368,8 +407,6 @@ fn resolveOwnedPathField(alloc: std.mem.Allocator, config_path: []const u8, fiel
 /// 将解析到的 TOML 键值对应用到 `AppConfig`。
 ///
 /// 支持的 section/key：
-/// - [paths] base/anime
-/// - [runtime] cache_dir/log_dir
 /// - [options] use_cn/debug
 /// - [llm] url/api_key/model/prompt_template
 /// - [bangumi] user_agent
@@ -382,22 +419,6 @@ fn applyTomlKeyValue(
     key: []const u8,
     value: TomlValue,
 ) !void {
-    if (std.mem.eql(u8, section, "paths")) {
-        if (std.mem.eql(u8, key, "base")) {
-            if (value == .string) try replaceOwnedString(alloc, &cfg.base, value.string);
-        } else if (std.mem.eql(u8, key, "anime")) {
-            if (value == .string) try replaceOwnedString(alloc, &cfg.anime, value.string);
-        }
-        return;
-    }
-    if (std.mem.eql(u8, section, "runtime")) {
-        if (std.mem.eql(u8, key, "cache_dir")) {
-            if (value == .string) try replaceOwnedString(alloc, &cfg.cache_dir, value.string);
-        } else if (std.mem.eql(u8, key, "log_dir")) {
-            if (value == .string) try replaceOwnedString(alloc, &cfg.log_dir, value.string);
-        }
-        return;
-    }
     if (std.mem.eql(u8, section, "options")) {
         if (std.mem.eql(u8, key, "use_cn")) {
             if (value == .boolean) cfg.use_cn = value.boolean;
@@ -441,23 +462,26 @@ fn applyTomlKeyValue(
     }
 }
 
-/// 解析一个 TOML 双引号字符串，并返回 owned slice。
-///
-/// 当前仅支持单行、双引号格式（"...")，并处理常见转义字符。
-fn parseTomlStringOwned(alloc: std.mem.Allocator, src: []const u8) ![]const u8 {
-    // 仅支持双引号字符串（单行）
-    if (src.len < 2 or src[0] != '"') return error.InvalidToml;
-    var i: usize = 1;
+/// 路径支持不转义的单引号、转义的双引号，且必须完整占用一行。
+/// 其它字段沿用原有的双引号解析方式，数组元素后允许再接逗号。
+fn parseTomlStringOwned(alloc: std.mem.Allocator, src: []const u8, mode: enum { path, other }) ![]const u8 {
+    if (src.len < 2 or (src[0] != '"' and !(mode == .path and src[0] == '\''))) return error.InvalidToml;
+    const width: usize = if (mode == .path and src.len >= 3 and src[1] == src[0] and src[2] == src[0]) 3 else 1;
+    var i: usize = width;
     var out = std.ArrayList(u8).empty;
     errdefer out.deinit(alloc);
 
     while (i < src.len) : (i += 1) {
         const c = src[i];
-        if (c == '"') {
-            // 忽略 closing quote 后面的内容（例如空白/逗号）
+        if (c == src[0] and std.mem.startsWith(u8, src[i..], src[0..width])) {
+            if (mode == .path) {
+                if (i + width != src.len) return error.InvalidToml;
+                if (out.items.len == 0 or !std.unicode.utf8ValidateSlice(out.items)) return error.InvalidPathConfiguration;
+                for (out.items) |byte| if (std.ascii.isControl(byte)) return error.InvalidPathConfiguration;
+            }
             return out.toOwnedSlice(alloc);
         }
-        if (c == '\\') {
+        if (src[0] == '"' and c == '\\') {
             i += 1;
             if (i >= src.len) return error.InvalidToml;
             const esc = src[i];
@@ -467,7 +491,22 @@ fn parseTomlStringOwned(alloc: std.mem.Allocator, src: []const u8) ![]const u8 {
                 't' => try out.append(alloc, '\t'),
                 '\\' => try out.append(alloc, '\\'),
                 '"' => try out.append(alloc, '"'),
-                else => try out.append(alloc, esc),
+                else => if (mode == .path) {
+                    const digits: usize = switch (esc) {
+                        'x' => 2,
+                        'u' => 4,
+                        'U' => 8,
+                        else => return error.InvalidToml,
+                    };
+                    if (src.len - i <= digits) return error.InvalidToml;
+                    const hex = src[i + 1 ..][0..digits];
+                    for (hex) |digit| if (!std.ascii.isHex(digit)) return error.InvalidToml;
+                    const cp = std.fmt.parseInt(u21, hex, 16) catch return error.InvalidToml;
+                    var buf: [4]u8 = undefined;
+                    const n = std.unicode.utf8Encode(cp, &buf) catch return error.InvalidToml;
+                    try out.appendSlice(alloc, buf[0..n]);
+                    i += digits;
+                } else try out.append(alloc, esc),
             }
             continue;
         }
@@ -487,7 +526,7 @@ fn parseTomlStringArrayLine(alloc: std.mem.Allocator, out: *std.ArrayList([]cons
         if (line[i] == ']') return true;
         if (line[i] != '"') continue;
         const rest = line[i..];
-        const s = try parseTomlStringOwned(alloc, rest);
+        const s = try parseTomlStringOwned(alloc, rest, .other);
         errdefer alloc.free(s);
         try out.append(alloc, s);
 
@@ -576,6 +615,59 @@ test "config resolves paths, keeps quoted brackets in arrays and rejects incompl
     }
     try tmp.dir.writeFile(t.io, .{ .sub_path = "config.toml", .data = "[specials]\nfolders = [\"../input\"]" });
     try t.expectError(error.InvalidSpecialFolder, loadFromFile(t.io, alloc, path, ""));
+}
+
+test "path settings preserve literal backslashes, quotes, comment characters and Unicode escapes" {
+    const t = std.testing;
+    var tmp = t.tmpDir(.{});
+    defer tmp.cleanup();
+    const root = try tmp.dir.realPathFileAlloc(t.io, ".", t.allocator);
+    defer t.allocator.free(root);
+    const path = try std.Io.Dir.path.join(t.allocator, &.{ root, "config.toml" });
+    defer t.allocator.free(path);
+    try tmp.dir.writeFile(t.io, .{ .sub_path = "config.toml", .data =
+        \\paths.base = 'Shows\#1' # literal
+        \\paths.'anime' = "Library\\\u732B\U0001F31F" # escaped
+        \\["runtime"]
+        \\cache_dir = 'data #1'
+        \\log_dir = "it's #2"
+    });
+    var cfg = try loadFromFile(t.io, t.allocator, path, "");
+    defer deinit(&cfg, t.allocator);
+    for ([_][]const u8{ "Shows\\#1", "Library\\猫🌟", "data #1", "it's #2" }, [_][]const u8{ cfg.base, cfg.anime, cfg.cache_dir, cfg.log_dir }) |rel, actual| {
+        const expected = try std.Io.Dir.path.join(t.allocator, &.{ root, rel });
+        defer t.allocator.free(expected);
+        try t.expectEqualStrings(expected, actual);
+    }
+}
+
+test "invalid path settings never fall back to a different destination" {
+    const t = std.testing;
+    var tmp = t.tmpDir(.{});
+    defer tmp.cleanup();
+    const root = try tmp.dir.realPathFileAlloc(t.io, ".", t.allocator);
+    defer t.allocator.free(root);
+    const path = try std.Io.Dir.path.join(t.allocator, &.{ root, "config.toml" });
+    defer t.allocator.free(path);
+    for ([_][]const u8{
+        "[paths]\nanime = unquoted",
+        "[paths]\nanime 'missing equals'",
+        "[paths]\n'anime' = 'one'\nanime = 'two'",
+        "[paths]\nbase = false",
+        "[paths]\nanime = \"D:\\Anime\"",
+        "[paths]\nanime = 'output' trailing",
+        "[paths]\nanime = 'unfinished",
+        "[paths]\nbase = \"one\"\nbase = 'two'",
+        "[runtime]\ncache_dir = []",
+        "[runtime]\nlog_dir = \"\\uD800\"",
+    }) |bad| {
+        try tmp.dir.writeFile(t.io, .{ .sub_path = "config.toml", .data = bad });
+        try t.expectError(error.InvalidToml, loadFromFile(t.io, t.allocator, path, ""));
+    }
+    for ([_][]const u8{ "[paths]\nbase = ''", "[paths]\nanime = \"D:\\temp\"", "[runtime]\ncache_dir = \"bad\\u0000dir\"" }) |bad| {
+        try tmp.dir.writeFile(t.io, .{ .sub_path = "config.toml", .data = bad });
+        try t.expectError(error.InvalidPathConfiguration, loadFromFile(t.io, t.allocator, path, ""));
+    }
 }
 
 test "preview and override flags combine with existing CLI forms" {

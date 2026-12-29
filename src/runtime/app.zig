@@ -22,7 +22,7 @@ pub fn run(io: std.Io, alloc: Allocator, cfg: config.AppConfig) !void {
 }
 
 /// The browser runs the same resolver and preflight, retaining a plan instead of writing it.
-pub fn prepare(io: std.Io, alloc: Allocator, cfg: config.AppConfig, review: ?*Review, previous: ?*const cache.CacheData) !void {
+pub fn prepare(io: std.Io, alloc: Allocator, cfg: config.AppConfig, review: ?*Review, previous: ?*const Review) !void {
     const preview = review != null or cfg.dry_run or cfg.export_path != null;
     api.llm.configure(.{
         .url = cfg.llm_url,
@@ -40,13 +40,14 @@ pub fn prepare(io: std.Io, alloc: Allocator, cfg: config.AppConfig, review: ?*Re
     const cache_file = try Dir.path.join(alloc, &.{ cfg.cache_dir, "cache.json" });
     defer alloc.free(cache_file);
     if (cfg.export_path) |path| try validateTemplatePath(io, alloc, path, cache_file);
-    var data = if (previous) |old| try cache.store.clone(alloc, old) else cache.loadCache(io, alloc, cache_file) catch |err| {
+    const snapshot = if (previous) |old| old.cache_snapshot else if (cfg.offline or (preview and review == null)) null else try cache.store.Snapshot.capture(io, cache_file);
+    var data = if (previous) |old| try cache.store.clone(alloc, &old.data.?) else cache.loadCache(io, alloc, cache_file) catch |err| {
         log.err("缓存读取失败，已保留原文件: {s} ({s})\n", .{ cache_file, @errorName(err) });
         return err;
     };
     var retained = false;
     defer if (!retained) data.deinit(alloc);
-    try syncCacheRoots(alloc, cfg, &data);
+    try syncCacheRoots(io, alloc, cfg, &data);
     log.info("缓存加载完成 (WorkItems: {} 条, Seasons: {} 条)\n", .{ data.work_items.count(), data.seasons.count() });
 
     const top_folders = try scan.readTopFolders(io, alloc, cfg.base);
@@ -94,6 +95,7 @@ pub fn prepare(io: std.Io, alloc: Allocator, cfg: config.AppConfig, review: ?*Re
             }
         }
         view.cache_path = try a.dupe(u8, cache_file);
+        view.cache_snapshot = snapshot;
         view.data = data;
         retained = true;
         return;
@@ -109,7 +111,10 @@ pub fn prepare(io: std.Io, alloc: Allocator, cfg: config.AppConfig, review: ?*Re
     if (!preview and items.len > 0) {
         try validateRuntimePaths(io, alloc, cfg.base, cfg.anime);
         try output.commit(io, alloc, cfg.anime);
-        if (!cfg.offline) try cache.saveCache(io, cache_file, &data);
+        if (!cfg.offline) cache.store.saveIfCurrent(io, cache_file, &data, snapshot) catch |err| switch (err) {
+            error.CacheChanged => log.warn("整理期间缓存已被其他进程更新，已保留较新缓存。\n", .{}),
+            else => return err,
+        };
     }
     resolved.print();
     log.print("[SUMMARY] 正片核对={} 部，缺集={} 部，缺少视频={} 集，未核对={} 个处理单元\n", .{ missing.groups.count(), missing.incomplete, missing.count, items.len - missing.checked });
@@ -120,13 +125,27 @@ pub fn prepare(io: std.Io, alloc: Allocator, cfg: config.AppConfig, review: ?*Re
     log.print("[SUMMARY] 新建硬链接={}，复制={}，保留已有文件={}，本轮目标冲突={}\n", .{ output.linked, output.copied, output.existing, output.conflicts });
 }
 
-fn syncCacheRoots(alloc: Allocator, cfg: config.AppConfig, data: *cache.CacheData) !void {
-    const source = try alloc.dupe(u8, cfg.base);
-    errdefer alloc.free(source);
+fn syncCacheRoots(io: std.Io, alloc: Allocator, cfg: config.AppConfig, data: *cache.CacheData) !void {
+    var buf: [Dir.max_path_bytes]u8 = undefined;
+    const source = buf[0..try Dir.cwd().realPathFile(io, cfg.base, &buf)];
+    // Older caches may omit the root or store a path relative to the working directory.
+    if (data.source_root.len != 0 and !pathEquals(source, data.source_root)) {
+        const old = Dir.cwd().realPathFileAlloc(io, data.source_root, alloc) catch |err| switch (err) {
+            error.OutOfMemory => return err,
+            else => null,
+        };
+        defer if (old) |path| alloc.free(path);
+        if (old == null or !pathEquals(source, old.?)) {
+            log.warn("输入目录已变化，忽略旧目录的自动匹配记录，保留按 ID 缓存的剧集信息。\n", .{});
+            data.clearWorkItems(alloc);
+        }
+    }
+    const owned_source = try alloc.dupe(u8, source);
+    errdefer alloc.free(owned_source);
     const target = try alloc.dupe(u8, cfg.anime);
     alloc.free(data.source_root);
     alloc.free(data.target_root);
-    data.source_root = source;
+    data.source_root = owned_source;
     data.target_root = target;
 }
 
@@ -176,7 +195,7 @@ fn offlineEpisodes(alloc: Allocator, use_cn: bool, id: i32, cached: ?cache.Cache
 fn loadEpisodeList(io: std.Io, alloc: Allocator, use_cn: bool, id: i32, cached: ?cache.CachedSeasonInfo, files: []const scan.LocalFileInfo, refresh: bool, comptime fetch: anytype) !?EpisodeResult {
     const now = std.Io.Timestamp.now(io, .real).toSeconds();
     if (cached) |season| {
-        if (!refresh and try reusable(alloc, season, files, use_cn, now)) {
+        if (season.bangumi_season_id == id and !refresh and try reusable(alloc, season, files, use_cn, now)) {
             log.info("本地文件未变，复用近期剧集信息 (ID={d})\n", .{id});
             return .{ .list = try cachedEpisodes(alloc, season), .fetched_at = season.fetched_at };
         }
@@ -188,7 +207,7 @@ fn loadEpisodeList(io: std.Io, alloc: Allocator, use_cn: bool, id: i32, cached: 
     };
     if (fresh) |list| return .{ .list = list, .fetched_at = now };
     if (cached) |season| {
-        if (season.episodes.count() > 0) {
+        if (season.bangumi_season_id == id and (season.use_cn == null or season.use_cn == use_cn) and season.episodes.count() > 0) {
             log.info("使用缓存中的剧集信息 (ID={d})\n", .{id});
             return .{ .list = try cachedEpisodes(alloc, season), .fetched_at = null };
         }
@@ -225,7 +244,7 @@ fn processOneWorkItem(
     const season = result.season orelse {
         try requireNoManualEpisodes(files.items);
         if (!cfg.offline and !cfg.rematch) try link.writeFiles(io, alloc, cfg.anime, wi.output_rel, files.items, null, summary);
-        if (review) |view| try view.capture(wi, result, first, null, null);
+        if (review) |view| try view.capture(wi, result, first, null, null, cfg.special_folders);
         return;
     };
     const folder = try util.sanitizeFilename(alloc, season.name);
@@ -288,7 +307,7 @@ fn processOneWorkItem(
         log.info("保留 {d} 个附加文件或季号不明文件的原名，不参与正片匹配。\n", .{unchanged.items.len});
         try link.writeFiles(io, alloc, cfg.anime, folder, unchanged.items, null, summary);
     }
-    if (review) |view| try view.capture(wi, result, first, info, special);
+    if (review) |view| try view.capture(wi, result, first, info, special, cfg.special_folders);
     if (tpl) |template| try template.record(alloc, wi.key, season.id, info, special);
 }
 
@@ -404,9 +423,9 @@ fn formatMissing(alloc: Allocator, numbers: []const f64) ![]u8 {
 }
 
 fn validateTemplatePath(io: std.Io, alloc: Allocator, path: []const u8, cache_file: []const u8) !void {
-    const target = try resolveOutputPath(io, alloc, path);
+    const target = try resolvePath(io, alloc, path);
     defer alloc.free(target);
-    const reserved = try resolveOutputPath(io, alloc, cache_file);
+    const reserved = try resolvePath(io, alloc, cache_file);
     defer alloc.free(reserved);
     const legacy = try Dir.path.join(alloc, &.{ Dir.path.dirname(reserved).?, "cache.yaml" });
     defer alloc.free(legacy);
@@ -433,6 +452,15 @@ pub fn validateRuntimePaths(io: std.Io, alloc: Allocator, base: []const u8, anim
 
 /// 尚不存在的输出目录也要解析已存在的上级目录（可能是符号链接）。
 pub fn resolveOutputPath(io: std.Io, alloc: Allocator, path: []const u8) ![]u8 {
+    // Check the original root before resolving it. Web previews must reject the
+    // same symlinks, junctions and regular files as the CLI preflight.
+    if (Dir.cwd().statFile(io, path, .{ .follow_symlinks = false })) |st| {
+        if (st.kind != .directory) return error.InvalidOutputPath;
+    } else |err| if (err != error.FileNotFound) return err;
+    return resolvePath(io, alloc, path);
+}
+
+fn resolvePath(io: std.Io, alloc: Allocator, path: []const u8) ![]u8 {
     const cwd = try std.process.currentPathAlloc(io, alloc);
     defer alloc.free(cwd);
     const absolute = try Dir.path.resolveAlloc(alloc, &.{ cwd, path });
@@ -501,6 +529,9 @@ test "network failure falls back to sorted episode metadata without borrowing ca
     try t.expectEqualStrings("one", list.items[0].name);
     try t.expectEqualStrings("two", list.items[1].name);
     try t.expect((try loadEpisodeList(t.io, alloc, true, 99, null, &.{}, false, offline.fetch)) == null);
+    try t.expect((try loadEpisodeList(t.io, alloc, true, 100, cached, &.{}, false, offline.fetch)) == null);
+    cached.use_cn = false;
+    try t.expect((try loadEpisodeList(t.io, alloc, true, 99, cached, &.{}, false, offline.fetch)) == null);
 }
 
 test "episode reuse requires identical files, language and a recent successful refresh" {
@@ -693,4 +724,46 @@ test "bonus clips and mixed-in films cannot occupy regular episodes" {
     }
     const regular: scan.LocalFileInfo = .{ .name_only = "S02E01", .rel_path = "S02E01.mkv", .full_path = "", .ext = ".mkv" };
     try t.expect(!keepOriginal(regular, .tv, 2));
+}
+
+test "switching libraries invalidates same-named folders but keeps metadata for explicit IDs" {
+    const t = std.testing;
+    const alloc = t.allocator;
+    var tmp = t.tmpDir(.{});
+    defer tmp.cleanup();
+    try tmp.dir.createDirPath(t.io, "old/Demo");
+    try tmp.dir.createDirPath(t.io, "new/Demo");
+    try tmp.dir.writeFile(t.io, .{ .sub_path = "new/Demo/E01.mkv", .data = "new" });
+    try tmp.dir.writeFile(t.io, .{ .sub_path = "app.toml", .data = "[paths]\nbase=\"new\"\nanime=\"out\"" });
+    const path = try tmp.dir.realPathFileAlloc(t.io, "app.toml", alloc);
+    defer alloc.free(path);
+    var cfg = try config.loadFromFile(t.io, alloc, path, "");
+    defer config.deinit(&cfg, alloc);
+    cfg.offline = true;
+    try tmp.dir.createDirPath(t.io, "cache");
+    try tmp.dir.writeFile(t.io, .{ .sub_path = "cache/cache.json", .data =
+        \\{"work_items":{"Demo":{"source_rel":"Demo","target_rel":"Demo","search_term":"Demo","bangumi_season_id":42,"bangumi_season_name":"OldShow","use_cn":true}},
+        \\"seasons":{"42":{"bangumi_season_id":42,"bangumi_season_name":"OldShow","total_bangumi_episodes":1,"use_cn":true,
+        \\"episodes":{"E1":{"bangumi_sort":1,"bangumi_name":"first"}}}}}
+    });
+    const cache_file = try tmp.dir.realPathFileAlloc(t.io, "cache/cache.json", alloc);
+    defer alloc.free(cache_file);
+    var data = try cache.loadCache(t.io, alloc, cache_file);
+    defer data.deinit(alloc);
+    try syncCacheRoots(t.io, alloc, cfg, &data);
+    try syncCacheRoots(t.io, alloc, cfg, &data);
+    try t.expectEqual(1, data.work_items.count());
+    const old = try tmp.dir.realPathFileAlloc(t.io, "old", alloc);
+    defer alloc.free(old);
+    const owned_old = try alloc.dupe(u8, old);
+    alloc.free(data.source_root);
+    data.source_root = owned_old;
+    try cache.saveCache(t.io, cache_file, &data);
+    try run(t.io, alloc, cfg);
+    try t.expectError(error.FileNotFound, tmp.dir.access(t.io, "out", .{}));
+    cfg.overrides = try @import("../io/overrides.zig").parse(alloc,
+        \\{"Demo":{"subject_id":42}}
+    );
+    try run(t.io, alloc, cfg);
+    try tmp.dir.access(t.io, "out/OldShow/E1 - first.mkv", .{});
 }

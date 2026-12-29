@@ -7,12 +7,45 @@ pub const BangumiOptions = struct {
     user_agent: ?[]const u8 = null,
 };
 
-const default_user_agent = "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/120.0.0.0 Safari/537.36";
+const default_user_agent = @import("../version.zig").user_agent;
 var g_user_agent: ?[]const u8 = null;
 
 pub fn configureBangumi(opts: BangumiOptions) void {
     const agent = opts.user_agent orelse "";
     g_user_agent = if (agent.len > 0) agent else null;
+}
+
+// A stalled endpoint otherwise occupies the console's single resolver indefinitely.
+// Both tasks must finish before the caller releases the HTTP client or body buffer.
+fn fetchTimed(client: *std.http.Client, options: std.http.Client.FetchOptions, timeout: std.Io.Duration) !std.http.Client.FetchResult {
+    const Outcome = union(enum) {
+        response: std.http.Client.FetchError!std.http.Client.FetchResult,
+        timer: std.Io.Cancelable!void,
+    };
+    var buffer: [2]Outcome = undefined;
+    var race = std.Io.Select(Outcome).init(client.io, &buffer);
+    defer race.cancelDiscard();
+    try race.concurrent(.response, std.http.Client.fetch, .{ client, options });
+    try race.concurrent(.timer, std.Io.sleep, .{ client.io, timeout, .awake });
+    return switch (try race.await()) {
+        .response => |response| response,
+        .timer => |timer| {
+            try timer;
+            return error.Timeout;
+        },
+    };
+}
+
+test "a server that accepts connections without responding times out" {
+    const t = std.testing;
+    const address: std.Io.net.IpAddress = .{ .ip4 = .loopback(0) };
+    var listener = try address.listen(t.io, .{});
+    defer listener.deinit(t.io);
+    const url = try std.fmt.allocPrint(t.allocator, "http://127.0.0.1:{d}/", .{listener.socket.address.getPort()});
+    defer t.allocator.free(url);
+    var client = std.http.Client{ .io = t.io, .allocator = t.allocator };
+    defer client.deinit();
+    try t.expectError(error.Timeout, fetchTimed(&client, .{ .location = .{ .url = url } }, .fromMilliseconds(150)));
 }
 
 /// 统一 API 模块入口：
@@ -121,7 +154,7 @@ pub const llm = struct {
         var response_writer = std.Io.Writer.Allocating.init(alloc);
         defer response_writer.deinit();
 
-        const result = client.fetch(.{
+        const result = fetchTimed(&client, .{
             .location = .{ .url = url },
             .method = .POST,
             .payload = body,
@@ -130,7 +163,7 @@ pub const llm = struct {
                 .authorization = .{ .override = auth_header_value },
             },
             .response_writer = &response_writer.writer,
-        }) catch |err| {
+        }, .fromSeconds(60)) catch |err| {
             log.print("[LLM] API 请求失败: {}\n", .{err});
             return err;
         };
@@ -369,7 +402,7 @@ fn fetchBangumi(client: *std.http.Client, url: []const u8, payload: ?[]const u8)
     var response_writer = std.Io.Writer.Allocating.init(client.allocator);
     defer response_writer.deinit();
 
-    const result = try client.fetch(.{
+    const result = try fetchTimed(client, .{
         .location = .{ .url = url },
         .payload = payload,
         .headers = .{
@@ -377,7 +410,7 @@ fn fetchBangumi(client: *std.http.Client, url: []const u8, payload: ?[]const u8)
             .content_type = if (payload != null) .{ .override = "application/json" } else .omit,
         },
         .response_writer = &response_writer.writer,
-    });
+    }, .fromSeconds(20));
     if (result.status != .ok) {
         log.print("    [API] Bangumi 请求失败: {}\n", .{result.status});
         return error.ApiError;

@@ -63,7 +63,8 @@ const check = (id, label, on, disabled = false) =>
   html(label) +
   "</label>";
 const baseName = (s) => s.split(/[\\/]/).pop();
-const norm = (s) => s.replace(/\\/g, "/");
+// 预览总是使用 /。在 Unix 上，文件名中的反斜杠是普通字符。
+const norm = (s) => (info.sep === "\\" ? s.replace(/\\/g, "/") : s);
 const isSub = (f) => /\.(ass|srt|ssa|sub|idx|vtt)$/i.test(f.src);
 const pad = (n) => String(n).padStart(2, "0");
 const episodeLabel = (n, special) => (n == null ? "原名" : (special ? "SP" : "E") + pad(n));
@@ -86,17 +87,17 @@ const cards = new Map(),
   demoLibrary = demoPreview().items;
 function load(k, def) {
   try {
-    return JSON.parse(localStorage.getItem("aaa." + k)) ?? def;
+    return JSON.parse(localStorage.getItem("aaa." + info.profile + "." + k)) ?? def;
   } catch {
     return def;
   }
 }
 function save(k, v) {
   try {
-    localStorage.setItem("aaa." + k, JSON.stringify(v));
+    localStorage.setItem("aaa." + info.profile + "." + k, JSON.stringify(v));
   } catch {}
 }
-let records = load("records", []);
+let records = [];
 function record(label, description) {
   records.unshift({ label, description, time: now() });
   records = records.slice(0, 60);
@@ -117,7 +118,10 @@ const errors = {
   AccessDenied: "没有权限，请检查目录访问权限。",
   PermissionDenied: "当前进程没有所需的读写权限。",
   InvalidOutputPath: "目标路径异常，可能存在同名文件或目录链接。",
+  NameTooLong: "目标路径或文件名过长，请缩短目录或文件名后重新扫描。",
+  Timeout: "请求超时，请稍后重试，或使用离线缓存。",
   SourceChanged: "源文件已变化，已停止整理，请重新扫描。",
+  ConfigurationChanged: "本机服务的配置已更换，请刷新页面后重新核对目录。",
   StalePreview: "预览已失效，可能已在另一个页面重新扫描，请刷新预览。",
   InvalidSelection: "选择无效，请重新扫描。",
   UnknownOverrideFile: "纠错规则中的源文件已不存在或不属于此季。",
@@ -133,6 +137,9 @@ const errors = {
   SubjectNotAnime: "该 Bangumi 条目不是动画。",
   InvalidRequest: "请求参数无效。",
   InvalidOverridePath: "纠错规则中含有无效的相对路径。",
+  DuplicateOverride: "纠错规则中有重复条目或文件路径，请检查斜杠和反斜杠。",
+  EmptyOverride: "每条纠错规则需要指定番剧 ID 或文件集号。",
+  InvalidEpisodeNumber: "集号必须是有效的非负数字。",
   InvalidSubjectId: "番剧 ID 应为正整数。",
   StreamTooLong: "数据太大，无法导入。",
   NoSpaceLeft: "磁盘剩余空间不足。",
@@ -174,16 +181,19 @@ function service(on) {
 async function wait(message, action) {
   if (running) return;
   running = true;
+  $("header").inert = $("main").inert = true;
   $("#busyText").textContent = message;
   $("#busy").hidden = false;
   try {
     return await action();
   } catch (e) {
+    if (["StalePreview", "SourceChanged", "ConfigurationChanged"].includes(e.code)) stale = true;
     toast(e.message, true);
     record("操作失败", e.message);
     if (plan) renderDetail();
   } finally {
     $("#busy").hidden = true;
+    $("header").inert = $("main").inert = false;
     running = false;
   }
 }
@@ -242,10 +252,12 @@ function showDashboard() {
 function setPlan(next, edited = false) {
   const prior = plan?.items[active]?.key;
   const keep = edited && prior;
-  const checked = new Map();
+  // 集号修改会重排文件。只保留原来勾选的源文件，避免把新出现的文件一起写入。
+  const checked = new Set();
   if (keep)
     for (const item of plan.items)
-      for (const f of item.files) checked.set(JSON.stringify([item.key, f.src]), selected.has(f.index));
+      for (const f of item.files)
+        if (selected.has(f.index)) checked.add(JSON.stringify([item.key, f.src]));
   plan = next;
   stale = false;
   active = keep
@@ -263,14 +275,14 @@ function setPlan(next, edited = false) {
   selected = new Set();
   for (const item of next.items)
     for (const f of item.files)
-      if (f.status === "planned" && (checked.get(JSON.stringify([item.key, f.src])) ?? true))
+      if (item.subject_id && f.status === "planned" && (!keep || checked.has(JSON.stringify([item.key, f.src]))))
         selected.add(f.index);
   showDashboard();
   render();
 }
 function example() {
   rules = Object.create(null);
-  setPlan(demoPreview());
+  setPlan({ ...demoPreview(), offline: prefs.offline });
 }
 function choose(index) {
   if (!plan?.items[index]) return;
@@ -313,7 +325,7 @@ function renderList() {
         (scope === "全部" ||
           (scope === "有缺集" && v.missing.length) ||
           (scope === "待匹配" && !v.subject_id) ||
-          (scope === "已完整" && v.episodes.length && !v.missing.length)) &&
+          (scope === "已完整" && v.episodes.some((ep) => !ep.special) && !v.missing.length)) &&
         [v.title, v.original, v.key, v.subject_id].join(" ").toLowerCase().includes(query),
     );
   $("#itemCount").textContent = list.length;
@@ -539,12 +551,13 @@ function renderDetail() {
 function renderRows() {
   const v = plan.items[active],
     files = filteredFiles(v),
-    wrap = $(".tablewrap");
+    wrap = $(".tablewrap"),
+    kinds = new Set(v.episodes.map((ep) => !!ep.special));
   wrap.innerHTML =
     '<div class="row head" role="row"><input type="checkbox" id="all" aria-label="全选当前列表"><div class="file">源文件</div><div class="num">集号</div><div class="dest">目标文件名</div><div class="labelcol" style="text-align:right">状态</div></div>' +
     (files
       .map((f, i) => {
-        const locked = f.status !== "planned" || stale,
+        const locked = !v.subject_id || f.status !== "planned" || stale,
           edited = rules[v.key]?.episodes?.[f.src] != null;
         const label =
           f.status === "existing"
@@ -581,7 +594,7 @@ function renderRows() {
           '" aria-label="更改 ' +
           html(f.src) +
           ' 集号" ' +
-          (!v.episodes.length || stale ? "disabled" : "") +
+          (!kinds.has(!!f.special) || stale ? "disabled" : "") +
           "><option>" +
           episodeLabel(f.episode, f.special) +
           '</option></select></div><div class="dest nowrap" title="' +
@@ -649,7 +662,7 @@ function scopeFiles() {
 }
 function updatePicked() {
   const v = plan.items[active],
-    all = filteredFiles(v).filter((f) => f.status === "planned"),
+    all = v.subject_id ? filteredFiles(v).filter((f) => f.status === "planned") : [],
     n = all.filter((f) => selected.has(f.index)).length;
   $("#all").checked = !!n && n === all.length;
   $("#all").indeterminate = !!n && n !== all.length;
@@ -670,9 +683,9 @@ function applyCard(v, c) {
 }
 async function loadCards(snapshot) {
   if (snapshot.offline || snapshot.demo || info.offline) return;
-  for (const item of snapshot.items) {
+  for (const [i, item] of snapshot.items.entries()) {
     if (snapshot !== plan) return;
-    if (!item.subject_id) continue;
+    if (!item.subject_id || Object.hasOwn(item, "cover")) continue;
     try {
       let c = cards.get(item.subject_id);
       if (!c) {
@@ -681,7 +694,12 @@ async function loadCards(snapshot) {
       }
       if (snapshot !== plan) return;
       applyCard(item, c);
-      renderList();
+      // 没有搜索时，新封面只影响对应行。搜索时原标题也会改变筛选结果。
+      if ($("#query").value.trim()) renderList();
+      else {
+        const art = $('#items [data-show="' + i + '"] .cover');
+        if (art) art.outerHTML = cover(item);
+      }
       if (item === plan.items[active] && $(".hero")) {
         $(".hero").outerHTML = homeCard(item);
         $("#change").onclick = searchSubject;
@@ -694,6 +712,7 @@ async function loadCards(snapshot) {
 async function preview(opts, manual, mode = "normal", edited = false) {
   const offline = opts.offline || mode === "offline";
   const body = {
+    profile: info.profile,
     base: opts.base,
     anime: opts.anime,
     use_cn: opts.use_cn,
@@ -704,8 +723,7 @@ async function preview(opts, manual, mode = "normal", edited = false) {
   };
   if (edited && !stale && plan && !plan.demo) body.previous = plan.token;
   const next = await request("preview", body);
-  next.offline = offline;
-  if (!offline) for (const item of next.items) applyCard(item, cards.get(item.subject_id));
+  if (!next.offline) for (const item of next.items) applyCard(item, cards.get(item.subject_id));
   return next;
 }
 function scan(mode = "normal", opts = prefs, manual = rules) {
@@ -713,14 +731,14 @@ function scan(mode = "normal", opts = prefs, manual = rules) {
     settings();
     return;
   }
-  const same = opts.base === prefs.base && opts.anime === prefs.anime;
+  const same = norm(opts.base) === norm(prefs.base) && norm(opts.anime) === norm(prefs.anime);
   const desired = same && !plan?.demo ? manual : Object.create(null);
   return wait(mode === "rematch" ? "正在重新匹配番剧…" : "正在扫描并检查目标文件…", async () => {
     const next = await preview(opts, desired, mode);
-    prefs = { ...opts, ready: true };
-    save("prefs", prefs);
+    prefs = { ...opts, offline: next.offline, llm: opts.llm && !next.offline, ready: true };
+    save("prefs", { ...prefs, llm: false });
     rules = desired;
-    setPlan(next);
+    setPlan(next, same && !plan?.demo);
     loadCards(next);
     const total = next.items.reduce((n, i) => n + i.files.length, 0);
     const msg = next.items.length + " 个条目，" + total + " 个文件";
@@ -738,7 +756,7 @@ async function editRule(rule) {
 function rePreview(nextRules) {
   return wait("正在更新匹配结果…", async () => {
     const next = plan.demo
-      ? demoPreview(nextRules)
+      ? { ...demoPreview(nextRules), offline: plan.offline }
       : await preview({ ...prefs, offline: plan.offline }, nextRules, "normal", true);
     rules = nextRules;
     setPlan(next, true);
@@ -900,7 +918,9 @@ function confirmFiles() {
           result.copied +
           " · 跳过 " +
           result.skipped +
-          (result.cache_warning ? "；缓存保存失败：" + result.cache_warning : "");
+          (result.cache_warning === "CacheChanged"
+            ? "；已保留其他进程更新的缓存"
+            : result.cache_warning ? "；缓存保存失败：" + result.cache_warning : "");
         files.forEach((f) => (f.status = "existing"));
       }
       record(demo ? "模拟整理" : "整理完成", (batch ? "全部番剧" : v.title) + " · " + message);
@@ -922,17 +942,23 @@ function confirmFiles() {
 function settings(draft = prefs) {
   openDialog(
     "目录设置",
-    '<p class="muted">选择存放番剧子目录的位置，以及整理后的输出位置。设置仅保存在这个浏览器，不会改写原配置。</p>' +
+    '<p class="muted">选择存放番剧子目录的位置，以及整理后的输出位置。目录与扫描偏好按启动配置保存在此浏览器，不会改写原配置。</p>' +
       field("base", "输入目录", draft.base, btn("browseBase", "浏览", "folder")) +
       field("anime", "输出目录", draft.anime, btn("browseAnime", "浏览", "folder")) +
       check("use_cn", "优先使用中文名称", draft.use_cn) +
       check("offline", "仅使用离线缓存（不请求 Bangumi）", draft.offline || info.offline, info.offline) +
       (info.has_llm
-        ? check("llm", "启用已配置的 OpenRouter 辅助识别（可能产生费用）", draft.llm, info.offline)
+        ? check("llm", "本页启用 OpenRouter 辅助识别（可能产生费用）", draft.llm, draft.offline || info.offline)
         : "") +
       '<p class="muted">输入与输出不能相同或互相嵌套。建议放在同一磁盘，以便使用硬链接。</p>',
     btn("cancel", "取消") + btn("save", "保存并扫描", "scan", "primary"),
   );
+  $("#offline").onchange = () => {
+    const llm = $("#llm");
+    if (!llm) return;
+    llm.disabled = $("#offline").checked;
+    if (llm.disabled) llm.checked = false;
+  };
   function read() {
     return {
       base: $("#base").value.trim(),
@@ -953,9 +979,13 @@ function settings(draft = prefs) {
     saveBtn.textContent = "检查目录…";
     try {
       await request("folders", { path: opts.base });
+      // 检查目录时可能已取消、重新打开设置或修改了路径。
+      if (!dialog.open || !saveBtn.isConnected) return;
+      if (JSON.stringify(opts) !== JSON.stringify(read())) throw Error("设置已更改，请重新保存。");
       dialog.close();
       scan("normal", opts);
     } catch (e) {
+      if (!dialog.open || !saveBtn.isConnected) return;
       dialogError(e.message);
       saveBtn.disabled = false;
       saveBtn.textContent = "保存并扫描";
@@ -1065,6 +1095,7 @@ $("#settings").onclick = $("#folders").onclick = () => {
 };
 $("#scan").onclick = () => scan();
 $("#options").onclick = () => {
+  if (!prefs || !plan) return;
   const menu = $("#menu");
   if (!menu.hidden) {
     menu.hidden = true;
@@ -1101,15 +1132,28 @@ $("#options").onclick = () => {
       }),
   );
 };
+function normalizePaths(entries) {
+  if (!entries || typeof entries !== "object" || Array.isArray(entries)) throw Error("请使用 AAA 导出的纠错规则。");
+  const result = Object.create(null);
+  for (const [key, value] of Object.entries(entries)) {
+    const path = norm(key);
+    if (Object.hasOwn(result, path)) throw Error(errors.DuplicateOverride);
+    result[path] = value;
+  }
+  return result;
+}
 $("#importFile").onchange = async (e) => {
   const file = e.target.files[0];
   if (!file) return;
   e.target.value = "";
   try {
     if (file.size >= 4 * 1024 * 1024) throw Error("纠错文件不能超过 4 MiB。");
-    const parsed = JSON.parse((await file.text()).replace(/^\uFEFF/, ""));
-    if (!parsed || typeof parsed !== "object" || Array.isArray(parsed)) throw Error("请使用 AAA 导出的纠错规则。");
-    await rePreview(Object.assign(Object.create(null), parsed));
+    const parsed = normalizePaths(JSON.parse((await file.text()).replace(/^\uFEFF/, "")));
+    for (const rule of Object.values(parsed)) {
+      if (!rule || typeof rule !== "object" || Array.isArray(rule)) throw Error("请使用 AAA 导出的纠错规则。");
+      if (Object.hasOwn(rule, "episodes")) rule.episodes = normalizePaths(rule.episodes);
+    }
+    await rePreview(parsed);
   } catch (err) {
     toast(err.message, true);
   }
@@ -1127,6 +1171,8 @@ document.addEventListener("keydown", (e) => {
 async function init() {
   try {
     info = await request("info");
+    $(".brand").title = "Anime Auto Arrange v" + info.version;
+    records = load("records", []);
     const stored = load("prefs", null);
     prefs = stored || {
       base: info.base,
@@ -1136,6 +1182,7 @@ async function init() {
       llm: false,
       ready: info.configured,
     };
+    prefs.llm = false;
     if (info.offline) prefs.offline = true;
     if (!prefs.ready) example();
     else {

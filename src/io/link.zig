@@ -221,12 +221,12 @@ pub const Summary = struct {
                 alloc.free(try ensureDirectory(io, alloc, root, rel, false));
                 last = rel;
             }
-            try self.writeOne(io, alloc, item.src, item.dest);
+            try self.writeOne(io, item.src, item.dest);
         }
     }
 
-    fn writeOne(self: *Summary, io: std.Io, alloc: std.mem.Allocator, src: []const u8, dest: []const u8) !void {
-        const copied = linkOrCopy(io, alloc, src, dest) catch |err| switch (err) {
+    fn writeOne(self: *Summary, io: std.Io, src: []const u8, dest: []const u8) !void {
+        const copied = linkOrCopy(io, src, dest) catch |err| switch (err) {
             error.PathAlreadyExists => {
                 self.existing += 1;
                 log.print("  [SKIP] 已存在，保留原文件: {s}\n", .{dest});
@@ -283,12 +283,19 @@ pub fn writeFiles(
         if (planning) {
             try summary.plan(io, alloc, root, file.full_path, dest);
         } else {
-            try summary.writeOne(io, alloc, file.full_path, dest);
+            try summary.writeOne(io, file.full_path, dest);
         }
     }
 }
 
 fn checkRoot(io: std.Io, root: []const u8) !void {
+    // 即使整个根目录还不存在，也要先检查每一级，避免 createDirPath 只创建一半。
+    const path = if (builtin.os.tag == .windows and Dir.path.getWin32PathType(u8, root) == .local_device) root[4..] else root;
+    var components = Dir.path.componentIterator(path);
+    while (components.next()) |part| {
+        if (std.mem.eql(u8, part.name, ".") or std.mem.eql(u8, part.name, "..")) continue;
+        try checkComponent(part.name);
+    }
     const st = Dir.cwd().statFile(io, root, .{ .follow_symlinks = false }) catch |err| {
         if (err == error.FileNotFound) return;
         return err;
@@ -299,8 +306,17 @@ fn checkRoot(io: std.Io, root: []const u8) !void {
 fn checkComponent(name: []const u8) !void {
     if (name.len == 0 or std.mem.eql(u8, name, ".") or std.mem.eql(u8, name, "..") or
         std.mem.findScalar(u8, name, 0) != null or std.mem.findScalar(u8, name, '/') != null or
-        (builtin.os.tag == .windows and std.mem.findAny(u8, name, "\\:") != null))
+        (builtin.os.tag == .windows and (std.mem.findAny(u8, name, "\\:*?\"<>|") != null or
+            name[name.len - 1] == '.' or name[name.len - 1] == ' ')))
         return error.InvalidOutputPath;
+    // 目标目录尚不存在时，stat 无法发现末级文件名过长。按拼完集号、标题和字幕后缀的全名检查。
+    switch (builtin.os.tag) {
+        .windows, .macos => {
+            const units = std.unicode.calcWtf16LeLen(name) catch return error.InvalidOutputPath;
+            if (units > 255) return error.NameTooLong;
+        },
+        else => if (name.len > Dir.max_name_bytes) return error.NameTooLong,
+    }
 }
 
 /// 拒绝沿输出子目录中的符号链接写到其它目录。
@@ -339,10 +355,10 @@ fn exists(io: std.Io, path: []const u8) !bool {
     return true;
 }
 
-fn linkOrCopy(io: std.Io, alloc: std.mem.Allocator, src: []const u8, dst: []const u8) !bool {
+fn linkOrCopy(io: std.Io, src: []const u8, dst: []const u8) !bool {
     const cwd = Dir.cwd();
     const result = if (builtin.os.tag == .windows)
-        windowsHardLink(alloc, src, dst)
+        windowsHardLink(src, dst)
     else
         cwd.hardLink(src, cwd, dst, io, .{});
     result catch |err| switch (err) {
@@ -363,12 +379,19 @@ fn linkOrCopy(io: std.Io, alloc: std.mem.Allocator, src: []const u8, dst: []cons
 // MoveFileExW 的 MOVEFILE_CREATE_HARDLINK 标志是保留值，不会创建硬链接。
 extern "kernel32" fn CreateHardLinkW(new: [*:0]const u16, existing: [*:0]const u16, security: ?*anyopaque) callconv(.winapi) c_int;
 
-fn windowsHardLink(alloc: std.mem.Allocator, src: []const u8, dst: []const u8) (Dir.HardLinkError || std.mem.Allocator.Error || error{InvalidWtf8})!void {
-    const src_w = try std.unicode.wtf8ToWtf16LeAllocZ(alloc, src);
-    defer alloc.free(src_w);
-    const dst_w = try std.unicode.wtf8ToWtf16LeAllocZ(alloc, dst);
-    defer alloc.free(dst_w);
-    if (CreateHardLinkW(dst_w.ptr, src_w.ptr, null) != 0) return;
+// 与 Zig 扫描/预检共用路径解析。把绝对 NT 前缀 \??\ 换成 Win32 长路径前缀 \\?\，
+// 同时保留盘符、UNC 或已带前缀的路径。普通相对路径也不能直接加前缀。
+fn windowsLinkPath(path: []const u8) Dir.HardLinkError!std.Io.Threaded.WindowsPathSpace {
+    var result = try std.Io.Threaded.sliceToPrefixedFileW(null, path, .{ .allow_relative = false });
+    std.debug.assert(std.os.windows.hasCommonNtPrefix(u16, result.span()));
+    result.data[1] = '\\';
+    return result;
+}
+
+fn windowsHardLink(src: []const u8, dst: []const u8) Dir.HardLinkError!void {
+    const src_w = try windowsLinkPath(src);
+    const dst_w = try windowsLinkPath(dst);
+    if (CreateHardLinkW(dst_w.span().ptr, src_w.span().ptr, null) != 0) return;
     return switch (std.os.windows.GetLastError()) {
         .FILE_EXISTS, .ALREADY_EXISTS => error.PathAlreadyExists,
         .NOT_SAME_DEVICE => error.CrossDevice,
@@ -376,8 +399,70 @@ fn windowsHardLink(alloc: std.mem.Allocator, src: []const u8, dst: []const u8) (
         .TOO_MANY_LINKS => error.LinkQuotaExceeded,
         .ACCESS_DENIED => error.AccessDenied,
         .FILE_NOT_FOUND, .PATH_NOT_FOUND => error.FileNotFound,
+        .FILENAME_EXCED_RANGE => error.NameTooLong,
+        .BAD_PATHNAME, .INVALID_NAME => error.BadPathName,
         else => error.Unexpected,
     };
+}
+
+test "overlong output components fail before any part of the batch is written" {
+    const t = std.testing;
+    const alloc = t.allocator;
+    var tmp = t.tmpDir(.{});
+    defer tmp.cleanup();
+    const base = try tmp.dir.realPathFileAlloc(t.io, ".", alloc);
+    defer alloc.free(base);
+    const root = try Dir.path.join(alloc, &.{ base, "out" });
+    defer alloc.free(root);
+    const src = try Dir.path.join(alloc, &.{ base, "input.mkv" });
+    defer alloc.free(src);
+    try tmp.dir.writeFile(t.io, .{ .sub_path = "input.mkv", .data = "video" });
+    const name = @as([252]u8, @splat('a')) ++ ".mkv";
+    try checkComponent(name[0..255]);
+    const bad_root = try Dir.path.join(alloc, &.{ root, name });
+    defer alloc.free(bad_root);
+    try t.expectError(error.NameTooLong, checkRoot(t.io, bad_root));
+    if (builtin.os.tag == .windows) try t.expectError(error.InvalidOutputPath, checkRoot(t.io, "ambiguous./out"));
+    if (builtin.os.tag == .windows or builtin.os.tag == .macos) {
+        const valid: [255][3]u8 = @splat("猫".*);
+        const overlong: [128][4]u8 = @splat("🌟".*);
+        try checkComponent(std.mem.asBytes(&valid));
+        try t.expectError(error.NameTooLong, checkComponent(std.mem.asBytes(&overlong)));
+    }
+    for ([_]bool{ true, false }) |preview| {
+        var summary: Summary = .{ .dry_run = preview, .defer_writes = !preview };
+        defer summary.deinit(alloc);
+        try t.expectError(error.NameTooLong, writeFiles(t.io, alloc, root, "Show", &.{
+            previewInput(src, "short.mkv"),
+            previewInput(src, name),
+        }, null, &summary));
+        if (!preview) try t.expectError(error.OutputPreflightFailed, summary.commit(t.io, alloc, root));
+        try t.expectError(error.FileNotFound, tmp.dir.access(t.io, "out", .{}));
+    }
+}
+
+test "Windows hard links support long source and target paths and preserve UNC prefixes" {
+    if (builtin.os.tag != .windows) return;
+    const t = std.testing;
+    const alloc = t.allocator;
+    const unc = try windowsLinkPath("\\\\server\\share\\dir\\file");
+    try t.expectEqualSlices(u16, std.unicode.utf8ToUtf16LeStringLiteral("\\\\?\\UNC\\server\\share\\dir\\file"), unc.span());
+    const drive = try windowsLinkPath("\\\\?\\C:\\example");
+    try t.expectEqualSlices(u16, std.unicode.utf8ToUtf16LeStringLiteral("\\\\?\\C:\\example"), drive.span());
+    var tmp = t.tmpDir(.{});
+    defer tmp.cleanup();
+    const dir = @as([140]u8, @splat('a')) ++ "/" ++ @as([124]u8, @splat('b'));
+    try tmp.dir.createDirPath(t.io, dir);
+    try tmp.dir.writeFile(t.io, .{ .sub_path = dir ++ "/original.mkv", .data = "test" });
+    const base = try tmp.dir.realPathFileAlloc(t.io, ".", alloc);
+    defer alloc.free(base);
+    const src = try Dir.path.join(alloc, &.{ base, dir, "original.mkv" });
+    defer alloc.free(src);
+    const dst = try Dir.path.join(alloc, &.{ base, dir, "linked.mkv" });
+    defer alloc.free(dst);
+    try windowsHardLink(src, dst);
+    try t.expectEqual(2, (try tmp.dir.statFile(t.io, dir ++ "/original.mkv", .{})).nlink);
+    try t.expectError(error.PathAlreadyExists, windowsHardLink(src, dst));
 }
 
 test "dry run leaves missing directories absent and identifies existing and repeated destinations" {

@@ -128,8 +128,41 @@ pub fn clone(alloc: std.mem.Allocator, data: *const CacheData) !CacheData {
     return parseJsonCache(alloc, writer.written());
 }
 
-/// 先写同目录临时文件，完整落盘后原子替换。失败时不删除原缓存。
+/// Detect a newer CLI or console run while a scan or review was in progress.
+/// Even a missing file is a meaningful snapshot on the first run.
+pub const Snapshot = struct {
+    const Stamp = struct {
+        inode: std.Io.File.INode,
+        size: u64,
+        modified: std.Io.Timestamp,
+        changed: std.Io.Timestamp,
+    };
+    json: ?Stamp,
+    legacy: ?Stamp,
+
+    fn stamp(io: std.Io, path: []const u8) !?Stamp {
+        const st = std.Io.Dir.cwd().statFile(io, path, .{}) catch |err| {
+            if (err == error.FileNotFound) return null;
+            return err;
+        };
+        return .{ .inode = st.inode, .size = st.size, .modified = st.mtime, .changed = st.ctime };
+    }
+
+    pub fn capture(io: std.Io, path: []const u8) !Snapshot {
+        const json = try stamp(io, path);
+        if (json != null or !std.mem.endsWith(u8, path, ".json")) return .{ .json = json, .legacy = null };
+        var buf: [std.Io.Dir.max_path_bytes]u8 = undefined;
+        const yaml_path = try std.fmt.bufPrint(&buf, "{s}.yaml", .{path[0 .. path.len - 5]});
+        return .{ .json = null, .legacy = try stamp(io, yaml_path) };
+    }
+};
+
 pub fn saveCache(io: std.Io, path: []const u8, cache: *CacheData) !void {
+    return saveIfCurrent(io, path, cache, null);
+}
+
+/// 先写同目录临时文件，完整落盘后再核对缓存是否仍为扫描时的版本。
+pub fn saveIfCurrent(io: std.Io, path: []const u8, cache: *CacheData, expected: ?Snapshot) !void {
     var atomic = try std.Io.Dir.cwd().createFileAtomic(io, path, .{ .make_path = true, .replace = true });
     defer atomic.deinit(io);
     var buffer: [16 * 1024]u8 = undefined;
@@ -138,6 +171,9 @@ pub fn saveCache(io: std.Io, path: []const u8, cache: *CacheData) !void {
     try writeJsonCache(&jw, cache);
     try writer.interface.flush();
     try atomic.file.sync(io);
+    if (expected) |snapshot| {
+        if (!std.meta.eql(snapshot, try Snapshot.capture(io, path))) return error.CacheChanged;
+    }
     try atomic.replace(io);
     cache.version = model.current_cache_version;
 }
@@ -512,6 +548,27 @@ test "cache imports all legacy episodes then atomically replaces JSON" {
     try t.expectEqualStrings("第二话", episodes.get("E2").?.bangumi_name);
     try tmp.dir.writeFile(io, .{ .sub_path = "cache.json", .data = "" });
     try t.expectError(error.InvalidCacheFile, loadCache(io, alloc, json_path));
+}
+
+test "cache save preserves new files and changes made during review" {
+    const t = std.testing;
+    var tmp = t.tmpDir(.{});
+    defer tmp.cleanup();
+    const dir = try tmp.dir.realPathFileAlloc(t.io, ".", t.allocator);
+    defer t.allocator.free(dir);
+    const path = try std.Io.Dir.path.join(t.allocator, &.{ dir, "cache.json" });
+    defer t.allocator.free(path);
+    var data = CacheData.init(t.allocator);
+    defer data.deinit(t.allocator);
+    const initial = try Snapshot.capture(t.io, path);
+    try saveIfCurrent(t.io, path, &data, initial);
+    try t.expectError(error.CacheChanged, saveIfCurrent(t.io, path, &data, initial));
+    const before = try Snapshot.capture(t.io, path);
+    try tmp.dir.writeFile(t.io, .{ .sub_path = "cache.json", .data = "newer" });
+    try t.expectError(error.CacheChanged, saveIfCurrent(t.io, path, &data, before));
+    const actual = try tmp.dir.readFileAlloc(t.io, "cache.json", t.allocator, .limited(256));
+    defer t.allocator.free(actual);
+    try t.expectEqualStrings("newer", actual);
 }
 
 test "bad cache versions and invalid maps do not become empty caches" {

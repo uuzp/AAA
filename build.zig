@@ -2,7 +2,8 @@ const std = @import("std");
 
 pub fn build(b: *std.Build) void {
     const target = b.standardTargetOptions(.{});
-    const optimize: std.lang.Optimize = b.option(std.lang.Optimize, "optimize", "debug, safe, fast, or small") orelse switch (b.graph.release_mode) {
+    const explicit_mode = b.option(std.lang.Optimize, "optimize", "debug, safe, fast, or small");
+    const optimize: std.lang.Optimize = explicit_mode orelse switch (b.graph.release_mode) {
         .fast => .fast,
         .safe => .safe,
         else => .small,
@@ -34,7 +35,7 @@ pub fn build(b: *std.Build) void {
     const test_module = b.createModule(.{
         .root_source_file = b.path("src/main.zig"),
         .target = target,
-        .optimize = .debug,
+        .optimize = explicit_mode orelse .debug,
     });
 
     const test_exe = b.addTest(.{

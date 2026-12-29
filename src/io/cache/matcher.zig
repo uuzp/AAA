@@ -174,9 +174,10 @@ pub fn getBaseNameWithoutEpisode(alloc: std.mem.Allocator, name: []const u8) ![]
 
 /// 同名时完整保留后缀；异名时只提取语言和字幕标记，不能把集号或片源信息带入新文件名。
 pub fn getSubtitleSuffix(sub_filename: []const u8, video_base: []const u8) []const u8 {
-    if (video_base.len > 0 and std.ascii.startsWithIgnoreCase(sub_filename, video_base) and
-        sub_filename.len > video_base.len and std.mem.findScalar(u8, "._- [", sub_filename[video_base.len]) != null)
-        return sub_filename[video_base.len..];
+    if (video_base.len > 0 and sub_filename.len > video_base.len and std.ascii.startsWithIgnoreCase(sub_filename, video_base)) {
+        const rest = sub_filename[video_base.len..];
+        if (std.mem.findScalar(u8, "._- [", rest[0]) != null or std.mem.startsWith(u8, rest, "【")) return rest;
+    }
 
     var start = std.mem.findScalarLast(u8, sub_filename, '.') orelse return "";
     while (std.mem.findScalarLast(u8, sub_filename[0..start], '.')) |dot| {
@@ -188,12 +189,40 @@ pub fn getSubtitleSuffix(sub_filename: []const u8, video_base: []const u8) []con
 }
 
 fn isSubtitleTag(tag: []const u8) bool {
-    for ([_][]const u8{ "forced", "default", "sdh", "cc", "signs", "scjp", "tcjp", "chs_jpn", "cht_jpn", "简体", "繁體", "繁体", "简日", "繁日" }) |value| {
+    for ([_][]const u8{
+        "forced", "default", "sdh", "cc", "signs", "scjp", "tcjp", "chs_jpn", "cht_jpn",
+        "简体",
+        "簡體",
+        "繁體",
+        "繁体",
+        "简中",
+        "簡中",
+        "繁中",
+        "简日",
+        "簡日",
+        "繁日",
+        "简体中文",
+        "簡體中文",
+        "繁体中文",
+        "繁體中文",
+        "中文简体",
+        "中文簡體",
+        "中文繁体",
+        "中文繁體",
+        "简日双语",
+        "簡日雙語",
+        "繁日双语",
+        "繁日雙語",
+    }) |value| {
         if (std.ascii.eqlIgnoreCase(tag, value)) return true;
     }
     var parts = std.mem.splitAny(u8, tag, "-_&");
     const lang = parts.next().?;
     if (lang.len < 2 or lang.len > 3) return false;
+    // WEB、WEB-DL、BD 等是版本信息，只有视频名也包含它们时才算同名。
+    for ([_][]const u8{ "web", "bd", "dvd", "tv", "cut", "raw", "hd", "fhd", "uhd", "hdr", "sdr", "avc", "aac", "dts" }) |release| {
+        if (std.ascii.eqlIgnoreCase(lang, release)) return false;
+    }
     for (lang) |c| if (!std.ascii.isAlphabetic(c)) return false;
     while (parts.next()) |part| {
         if (part.len < 2 or part.len > 4) return false;
@@ -400,6 +429,48 @@ fn isSubtitleExt(ext: []const u8, subtitle_exts: []const []const u8) bool {
     return util.isExtInListIgnoreAsciiCase(ext, subtitle_exts);
 }
 
+const LocalNumbers = std.AutoHashMap(u64, ?u64);
+const Numbering = enum { per_file, season, series };
+
+/// ep=1..24 与 sort=13..36 这类重叠区间，逐文件选择会把半季误判成重复压制。
+/// 只有每集恰有一个视频，且整套编号仅符合其中一种规则时，才让同目录文件共用该规则。
+fn completeNumbering(
+    alloc: std.mem.Allocator,
+    result: *const MatchResult,
+    local_numbers: *const LocalNumbers,
+    files: []const LocalFileInfo,
+    video_exts: []const []const u8,
+    total: usize,
+) !Numbering {
+    if (total < 2 or files.len < total or local_numbers.count() != total or result.matched.count() != total) return .per_file;
+    var numbers = local_numbers.iterator();
+    while (numbers.next()) |entry| {
+        if (entry.value_ptr.* != entry.key_ptr.* and result.matched.contains(entry.key_ptr.*)) break;
+    } else return .per_file;
+
+    var seen = std.AutoHashMap(u64, void).init(alloc);
+    defer seen.deinit();
+    var season = true;
+    var series = true;
+    for (files, result.status) |file, status| {
+        if (!isVideoExt(file.ext, video_exts)) continue;
+        const n = switch (status) {
+            .unknown_number => |n| n,
+            // 手选只提供原文件名作为编号方式的证据，指定值始终是 sort。
+            .matched => extractEpisodeNumber(file.name_only) orelse return .per_file,
+            .unnumbered => return .per_file,
+            .preserve => continue,
+        };
+        const key = sortKey(n);
+        if ((try seen.getOrPut(key)).found_existing) return .per_file;
+        season = season and local_numbers.contains(key);
+        series = series and result.matched.contains(key);
+        if (!season and !series) return .per_file;
+    }
+    if (seen.count() != total or season == series) return .per_file;
+    return if (season) .season else .series;
+}
+
 /// 将本地文件（视频/字幕）与 Bangumi episodes 尽量匹配。
 ///
 /// 策略：手动指定文件优先，其次是文件名中的集号，最后才做自然排序兜底。
@@ -418,7 +489,7 @@ pub fn matchFilesToEpisodes(
     @memset(result.status, .unnumbered);
     try result.matched.ensureTotalCapacity(@intCast(episodes.len));
     // 只采用能唯一指向一集的季内编号。手动规则仍用对外显示的 sort。
-    var local_numbers = std.AutoHashMap(u64, ?u64).init(alloc);
+    var local_numbers = LocalNumbers.init(alloc);
     defer local_numbers.deinit();
     for (episodes) |ep| {
         result.matched.putAssumeCapacity(sortKey(ep.sort), .{});
@@ -452,26 +523,28 @@ pub fn matchFilesToEpisodes(
         result.has_exact_match = true;
     }
 
-    // 按集号直接查询；文件名只解析一次，不再为每集扫描整份文件列表。
+    // 解析一次文件名，同时供整季编号判定和逐文件匹配使用。
     for (localFiles, 0..) |f, idx| {
         if (f.manual_episode != null) continue;
-        const num = switch (parseEpisodeHint(f.name_only)) {
-            .number => |n| n,
-            .unnumbered => continue,
-            .preserve => {
-                result.status[idx] = .preserve;
-                continue;
-            },
+        result.status[idx] = switch (parseEpisodeHint(f.name_only)) {
+            .number => |n| .{ .unknown_number = n },
+            .unnumbered => .unnumbered,
+            .preserve => .preserve,
         };
+    }
+    const numbering = try completeNumbering(alloc, &result, &local_numbers, localFiles, videoExts, episodes.len);
+    for (localFiles, 0..) |f, idx| {
+        if (result.status[idx] != .unknown_number) continue;
+        const num = result.status[idx].unknown_number;
         const direct = sortKey(num);
         const alias = local_numbers.get(direct) orelse null;
-        // S02E01 明示季内编号；裸 E29 先按总集号，找不到再查季内编号。
-        const use_local = alias != null and (!result.matched.contains(direct) or
-            (alias.? != direct and filter.detectSeasonNumber(f.name_only) != null));
-        const m = result.matched.getPtr(if (use_local) alias.? else direct) orelse {
-            result.status[idx] = .{ .unknown_number = num };
-            continue;
-        };
+        // 零散文件沿用原规则，S02E01 优先季内编号，裸 E29 先看总集号。
+        const use_local = alias != null and (!result.matched.contains(direct) or switch (numbering) {
+            .season => true,
+            .series => false,
+            .per_file => alias.? != direct and filter.detectSeasonNumber(f.name_only) != null,
+        });
+        const m = result.matched.getPtr(if (use_local) alias.? else direct) orelse continue;
         if (isVideoExt(f.ext, videoExts)) {
             // 候选齐全后再决定采用哪一版，避免扫描顺序影响字幕归属。
             if (m.video == null) {
@@ -543,44 +616,71 @@ fn alignCompleteSeason(
     }
 }
 
+/// 标题后只能跟语言或字幕标记。“Final - Alternate”不是 “Final” 的同名字幕。
+fn hasSubtitleStem(stem: []const u8, name: []const u8) bool {
+    if (stem.len == 0 or !std.ascii.startsWithIgnoreCase(name, stem)) return false;
+    const rest = name[stem.len..];
+    if (rest.len == 0) return true;
+    const tags = std.mem.trimStart(u8, rest, " ._-");
+    if (tags.len == 0 or (tags.len == rest.len and tags[0] != '[' and !std.mem.startsWith(u8, tags, "【"))) return false;
+    var parts = std.mem.splitScalar(u8, tags, '.');
+    while (parts.next()) |part| {
+        const tag = if (std.mem.startsWith(u8, part, "[") and std.mem.endsWith(u8, part, "]"))
+            part[1 .. part.len - 1]
+        else if (std.mem.startsWith(u8, part, "【") and std.mem.endsWith(u8, part, "】"))
+            part["【".len .. part.len - "】".len]
+        else
+            part;
+        if (!isSubtitleTag(tag)) return false;
+    }
+    return true;
+}
+
 fn subtitleAffinity(video: LocalFileInfo, sub: LocalFileInfo) usize {
     const parent = std.Io.Dir.path.dirname;
     const same_dir = std.mem.eql(u8, parent(video.rel_path) orelse "", parent(sub.rel_path) orelse "");
     const stem = video.name_only;
-    const matching_name = blk: {
-        if (!std.ascii.startsWithIgnoreCase(sub.name_only, stem)) break :blk false;
-        const rest = sub.name_only[stem.len..];
-        if (rest.len == 0) break :blk true;
-        if (rest[0] == '.') {
-            const tag = rest[1..];
-            break :blk isSubtitleTag(tag[0 .. std.mem.findScalar(u8, tag, '.') orelse tag.len]);
-        }
-        break :blk std.mem.findScalar(u8, "_- [", rest[0]) != null or std.mem.startsWith(u8, rest, "【");
-    };
+    const matching_name = hasSubtitleStem(stem, sub.name_only);
     // 同名优于仅同目录；多个候选是相同前缀时，选完整覆盖更多版本信息的那个。
     return (if (matching_name) 2 * (stem.len + 1) else 0) + @as(usize, @intFromBool(same_dir));
 }
 
-fn editionScore(video: LocalFileInfo, subs: []const LocalFileInfo) u8 {
-    var best: u8 = 0;
-    for (subs) |sub| {
+/// 只记唯一最匹配的视频。仅同目录（得分 1）不足以决定无编号字幕的归属。
+const SubtitleOwner = struct {
+    index: ?usize = null,
+    score: usize = 1,
+
+    fn consider(self: *SubtitleOwner, index: ?usize, video: LocalFileInfo, sub: LocalFileInfo) void {
         const score = subtitleAffinity(video, sub);
-        if (score > 1) best = @max(best, if (score % 2 == 1) @as(u8, 3) else 2);
+        if (score > self.score) {
+            self.* = .{ .index = index, .score = score };
+        } else if (score == self.score) self.index = null;
     }
-    return best;
-}
+};
 
 /// 仅在同一集有多个自动视频候选时消歧。落选视频和其专属字幕保留原名，不会再分到缺集。
 fn chooseEdition(m: *EpisodeMatch) void {
     if (m.alternatives.items.len == 0) return;
-    var best = editionScore(m.video.?, m.subs.items);
-    for (m.alternatives.items) |*other| {
-        if (m.video.?.manual_episode != null) break;
-        const score = editionScore(other.*, m.subs.items);
-        if (score > best or (score == best and naturalLessThan({}, other.*, m.video.?))) {
-            std.mem.swap(LocalFileInfo, &m.video.?, other);
-            best = score;
+    if (m.video.?.manual_episode == null) {
+        var preferred = &m.video.?;
+        for (m.alternatives.items) |*other| {
+            if (naturalLessThan({}, other.*, preferred.*)) preferred = other;
         }
+        // 每条字幕只支持一个版本。有多个各带字幕的版本时优先同目录，再按自然顺序。
+        var best: usize = 0;
+        for (m.subs.items) |sub| {
+            var owner: SubtitleOwner = .{};
+            owner.consider(0, m.video.?, sub);
+            for (m.alternatives.items, 1..) |other, i| owner.consider(i, other, sub);
+            const idx = owner.index orelse continue;
+            const candidate = if (idx == 0) &m.video.? else &m.alternatives.items[idx - 1];
+            const rank = 1 + owner.score % 2;
+            if (rank > best or (rank == best and naturalLessThan({}, candidate.*, preferred.*))) {
+                preferred = candidate;
+                best = rank;
+            }
+        }
+        if (preferred != &m.video.?) std.mem.swap(LocalFileInfo, &m.video.?, preferred);
     }
     var count: usize = 0;
     next_sub: for (m.subs.items) |sub| {
@@ -606,17 +706,38 @@ fn preferSubtitle(video: ?LocalFileInfo, a: LocalFileInfo, b: LocalFileInfo) boo
     return naturalLessThan({}, a, b);
 }
 
-/// 对剩余未匹配文件做“顺序兜底分配”：按自然排序把视频/字幕依次分配给 episode。
+/// 字幕按词典顺序排列后，同一视频的候选项在连续区间内，无需为每集遍历所有字幕。
+const UnnumberedSub = struct {
+    file: LocalFileInfo,
+    owner: SubtitleOwner = .{},
+
+    fn less(_: void, a: UnnumberedSub, b: UnnumberedSub) bool {
+        return order(a.file.name_only, b) == .lt;
+    }
+
+    fn order(stem: []const u8, sub: UnnumberedSub) std.math.Order {
+        return std.ascii.orderIgnoreCase(stem, sub.file.name_only);
+    }
+
+    fn considerVideo(subs: []UnnumberedSub, index: ?usize, video: LocalFileInfo) void {
+        const start = std.sort.lowerBound(UnnumberedSub, subs, video.name_only, order);
+        for (subs[start..]) |*sub| {
+            if (!std.ascii.startsWithIgnoreCase(sub.file.name_only, video.name_only)) break;
+            sub.owner.consider(index, video, sub.file);
+        }
+    }
+};
+
+/// 无集号视频按自然顺序补缺。无集号字幕只跟随对应视频，不按语言文件的排列顺序猜集号。
 fn assignRemainingFiles(
     alloc: std.mem.Allocator,
     matched: *std.AutoHashMap(u64, EpisodeMatch),
     remainingVideos: []LocalFileInfo,
-    remainingSubs: []LocalFileInfo,
+    remainingSubs: []UnnumberedSub,
     episodes: []api.Episode,
 ) !void {
     if (remainingVideos.len == 0 and remainingSubs.len == 0) return;
     var videoIdx: usize = 0;
-    var subIdx: usize = 0;
 
     const eps = try alloc.dupe(api.Episode, episodes);
     defer alloc.free(eps);
@@ -642,19 +763,25 @@ fn assignRemainingFiles(
         }
     }.less);
 
-    for (eps) |ep| {
-        const ep_key = sortKey(ep.sort);
-
-        if (matched.getPtr(ep_key)) |m| {
-            if (m.video == null and videoIdx < remainingVideos.len) {
-                m.video = remainingVideos[videoIdx];
-                videoIdx += 1;
-            }
-            if (m.subs.items.len == 0 and subIdx < remainingSubs.len) {
-                try m.subs.append(alloc, remainingSubs[subIdx]);
-                subIdx += 1;
-            }
+    std.sort.block(UnnumberedSub, remainingSubs, {}, UnnumberedSub.less);
+    for (eps, 0..) |ep, i| {
+        const m = matched.getPtr(sortKey(ep.sort)).?;
+        if (m.video == null and videoIdx < remainingVideos.len) {
+            m.video = remainingVideos[videoIdx];
+            videoIdx += 1;
         }
+        if (remainingSubs.len != 0) {
+            if (m.video) |video| UnnumberedSub.considerVideo(remainingSubs, i, video);
+            for (m.alternatives.items) |other| UnnumberedSub.considerVideo(remainingSubs, null, other);
+        }
+    }
+    if (remainingSubs.len == 0) return;
+    // 未获集号的视频也可能与字幕同名，不能把它的字幕移给别的版本。
+    for (remainingVideos[videoIdx..]) |other| UnnumberedSub.considerVideo(remainingSubs, null, other);
+    for (remainingSubs) |sub| {
+        const idx = sub.owner.index orelse continue;
+        const m = matched.getPtr(sortKey(eps[idx].sort)).?;
+        try m.subs.append(alloc, sub.file);
     }
 }
 
@@ -781,7 +908,7 @@ fn buildEpisodeCacheFromLocalFilesWithPrefix(
 
     var remainingVideos = std.ArrayList(LocalFileInfo).empty;
     defer remainingVideos.deinit(alloc);
-    var remainingSubs = std.ArrayList(LocalFileInfo).empty;
+    var remainingSubs = std.ArrayList(UnnumberedSub).empty;
     defer remainingSubs.deinit(alloc);
 
     for (localFiles, 0..) |f, idx| {
@@ -790,12 +917,11 @@ fn buildEpisodeCacheFromLocalFilesWithPrefix(
         if (isVideoExt(f.ext, videoExts)) {
             try remainingVideos.append(alloc, f);
         } else if (isSubtitleExt(f.ext, subtitleExts)) {
-            try remainingSubs.append(alloc, f);
+            try remainingSubs.append(alloc, .{ .file = f });
         }
     }
 
     std.sort.block(LocalFileInfo, remainingVideos.items, {}, naturalLessThan);
-    std.sort.block(LocalFileInfo, remainingSubs.items, {}, naturalLessThan);
 
     try assignRemainingFiles(alloc, &matched_used.matched, remainingVideos.items, remainingSubs.items, episodes);
 
@@ -1063,6 +1189,117 @@ test "episode versions bind only their own subtitles and preserve language suffi
     try std.testing.expectEqualStrings(".zh-Hans.forced.ass", getSubtitleSuffix("Other.E01.zh-Hans.forced.ass", "Title.E01"));
 }
 
+test "unnumbered subtitles follow the matching video together instead of filling missing episodes" {
+    const t = std.testing;
+    const alloc = t.allocator;
+    var episodes: api.EpisodeList = .empty;
+    defer episodes.deinit(alloc);
+    try episodes.appendSlice(alloc, &.{
+        .{ .sort = 1, .name = "First" },
+        .{ .sort = 2, .name = "Final" },
+        .{ .sort = 3, .name = "Extra" },
+    });
+    var files = [_]LocalFileInfo{
+        testFile("E01.mkv"),
+        testFile("Final.mkv"),
+        testFile("Final.en.ass"),
+        testFile("Final.zh-Hans.forced.srt"),
+        testFile("subs/final.ja.ass"),
+        testFile("Final【简体】.ass"),
+        testFile("Another.ass"),
+        testFile("Unrelated.srt"),
+        testFile("Final - Alternate.ass"),
+    };
+    for (0..2) |_| {
+        std.mem.reverse(LocalFileInfo, &files);
+        var info = try buildTempSeasonInfoForRename(alloc, 1, "Show", episodes, &files, &util.default_video_exts, &util.default_subtitle_exts, "E");
+        defer info.deinit(alloc);
+        try t.expectEqual(0, info.episodes.get("E1").?.subtitles.count());
+        const second = info.episodes.get("E2").?;
+        try t.expectEqualStrings("Final.mkv", second.video_src.?);
+        try t.expectEqual(4, second.subtitles.count());
+        try t.expectEqualStrings("E2 - Final.en.ass", second.subtitles.get("Final.en.ass").?);
+        try t.expectEqualStrings("E2 - Final.zh-Hans.forced.srt", second.subtitles.get("Final.zh-Hans.forced.srt").?);
+        try t.expect(second.subtitles.contains("subs/final.ja.ass"));
+        try t.expectEqualStrings("E2 - Final【简体】.ass", second.subtitles.get("Final【简体】.ass").?);
+        try t.expectEqual(0, info.episodes.get("E3").?.subtitles.count());
+    }
+}
+
+test "unnumbered subtitles with ambiguous stems stay unchanged and same-folder matches win" {
+    const alloc = std.testing.allocator;
+    var episodes: api.EpisodeList = .empty;
+    defer episodes.deinit(alloc);
+    try episodes.appendSlice(alloc, &.{ .{ .sort = 1, .name = "First" }, .{ .sort = 2, .name = "Next" } });
+    var files = [_]LocalFileInfo{
+        testFile("a/Clip.mkv"),
+        manualFile("b/Clip.mkv", 2),
+        testFile("b/Clip.zh.ass"),
+        testFile("subs/Clip.en.ass"),
+    };
+    var info = try buildTempSeasonInfoForRename(alloc, 1, "Show", episodes, &files, &util.default_video_exts, &util.default_subtitle_exts, "E");
+    defer info.deinit(alloc);
+    try std.testing.expectEqual(0, info.episodes.get("E1").?.subtitles.count());
+    const second = info.episodes.get("E2").?;
+    try std.testing.expectEqual(1, second.subtitles.count());
+    try std.testing.expect(second.subtitles.contains("b/Clip.zh.ass"));
+}
+
+test "unnumbered subtitle tags distinguish release labels from written Chinese and language variants" {
+    const t = std.testing;
+    var episodes: api.EpisodeList = .empty;
+    defer episodes.deinit(t.allocator);
+    try episodes.append(t.allocator, .{ .sort = 1, .name = "Final" });
+    var files = [_]LocalFileInfo{
+        testFile("Final.mkv"),
+        testFile("Final.WEB.en.ass"),
+        testFile("Final.BD.zh.ass"),
+        testFile("Final.Cut.de.ass"),
+        testFile("Final.web-DL.fr.srt"),
+        testFile("Final【簡體】.ass"),
+        testFile("Final.简体中文.ass"),
+        testFile("Final.繁體中文.srt"),
+    };
+    var info = try buildTempSeasonInfoForRename(t.allocator, 1, "Show", episodes, &files, &util.default_video_exts, &util.default_subtitle_exts, "E");
+    defer info.deinit(t.allocator);
+    const subs = info.episodes.get("E1").?.subtitles;
+    try t.expectEqual(3, subs.count());
+    try t.expectEqualStrings("E1 - Final【簡體】.ass", subs.get("Final【簡體】.ass").?);
+    try t.expectEqualStrings("E1 - Final.简体中文.ass", subs.get("Final.简体中文.ass").?);
+    try t.expectEqualStrings("E1 - Final.繁體中文.srt", subs.get("Final.繁體中文.srt").?);
+    try t.expect(hasSubtitleStem("Final.WEB", "Final.WEB.en"));
+}
+
+test "only the best matching encode gets credit for a shared subtitle prefix" {
+    const t = std.testing;
+    var episodes = [_]api.Episode{ .{ .sort = 1, .name = "First" }, .{ .sort = 2, .name = "Next" }, .{ .sort = 3, .name = "Last" } };
+    var files = [_]LocalFileInfo{
+        testFile("Show.E01.mkv"),
+        testFile("Show.E01 - Remux.mkv"),
+        testFile("Show.E01 - Remux.zh.srt"),
+        testFile("Show.E02.mkv"),
+        testFile("Show.E02.BD.mkv"),
+        testFile("subs/Show.E02.BD.en.ass"),
+        testFile("Show.E03.mkv"),
+        testFile("Show.E03.en.mkv"),
+        testFile("Show.E03.en.forced.ass"),
+    };
+    for (0..2) |_| {
+        std.mem.reverse(LocalFileInfo, &files);
+        var result = try matchFilesToEpisodes(t.allocator, &episodes, &files, &util.default_video_exts, &util.default_subtitle_exts);
+        defer result.deinit(t.allocator);
+        const first = result.matched.get(sortKey(1)).?;
+        try t.expectEqualStrings("Show.E01 - Remux.mkv", first.video.?.rel_path);
+        try t.expectEqual(1, first.subs.items.len);
+        const second = result.matched.get(sortKey(2)).?;
+        try t.expectEqualStrings("Show.E02.BD.mkv", second.video.?.rel_path);
+        try t.expectEqual(1, second.subs.items.len);
+        const third = result.matched.get(sortKey(3)).?;
+        try t.expectEqualStrings("Show.E03.en.mkv", third.video.?.rel_path);
+        try t.expectEqual(1, third.subs.items.len);
+    }
+}
+
 test "only a complete contiguous season permits an automatic number offset" {
     const alloc = std.testing.allocator;
     var episodes = [_]api.Episode{ .{ .sort = 2, .name = "二" }, .{ .sort = 1, .name = "一" } };
@@ -1098,6 +1335,52 @@ test "manually selecting an edition protects its video and its own subtitles" {
     try std.testing.expectEqual(2, ep.subs.items.len);
     try std.testing.expectEqualStrings("A.E01.ja.ass", ep.subs.items[0].rel_path);
     try std.testing.expectEqualStrings("B.E01.en.ass", ep.subs.items[1].rel_path);
+}
+
+test "a complete set of overlapping episode numbers uses one convention for videos and subtitles" {
+    const t = std.testing;
+    var episodes = [_]api.Episode{
+        .{ .sort = 3, .number = 1, .name = "Start" },
+        .{ .sort = 4, .number = 2, .name = "Next" },
+        .{ .sort = 5, .number = 3, .name = "More" },
+        .{ .sort = 6, .number = 4, .name = "End" },
+    };
+    var local = [_]LocalFileInfo{
+        testFile("E01.mkv"), testFile("E02.mkv"), testFile("E03.mkv"), testFile("E04.mkv"), testFile("E03.zh.ass"),
+    };
+    var global = [_]LocalFileInfo{
+        testFile("S02E03.mkv"), testFile("S02E04.mkv"), testFile("S02E05.mkv"), testFile("S02E06.mkv"), testFile("S02E03.en.ass"),
+    };
+    for (0..2) |_| {
+        std.mem.reverse(LocalFileInfo, &local);
+        std.mem.reverse(LocalFileInfo, &global);
+        var by_ep = try matchFilesToEpisodes(t.allocator, &episodes, &local, &util.default_video_exts, &util.default_subtitle_exts);
+        defer by_ep.deinit(t.allocator);
+        var by_sort = try matchFilesToEpisodes(t.allocator, &episodes, &global, &util.default_video_exts, &util.default_subtitle_exts);
+        defer by_sort.deinit(t.allocator);
+        for (episodes) |ep| {
+            try t.expect(by_ep.matched.get(sortKey(ep.sort)).?.video != null);
+            try t.expect(by_sort.matched.get(sortKey(ep.sort)).?.video != null);
+        }
+        const fifth = by_ep.matched.get(sortKey(5)).?;
+        try t.expectEqualStrings("E03.mkv", fifth.video.?.rel_path);
+        try t.expectEqualStrings("E03.zh.ass", fifth.subs.items[0].rel_path);
+        const third = by_sort.matched.get(sortKey(3)).?;
+        try t.expectEqualStrings("S02E03.mkv", third.video.?.rel_path);
+        try t.expectEqualStrings("S02E03.en.ass", third.subs.items[0].rel_path);
+    }
+
+    // Sparse lists keep the per-file rule. Explicit corrections always refer to sort.
+    var sparse = [_]LocalFileInfo{ testFile("E03.mkv"), testFile("S02E04.mkv") };
+    var partial = try matchFilesToEpisodes(t.allocator, &episodes, &sparse, &util.default_video_exts, &util.default_subtitle_exts);
+    defer partial.deinit(t.allocator);
+    try t.expectEqualStrings("E03.mkv", partial.matched.get(sortKey(3)).?.video.?.rel_path);
+    try t.expectEqualStrings("S02E04.mkv", partial.matched.get(sortKey(6)).?.video.?.rel_path);
+    local[2].manual_episode = 3;
+    var manual = try matchFilesToEpisodes(t.allocator, &episodes, &local, &util.default_video_exts, &util.default_subtitle_exts);
+    defer manual.deinit(t.allocator);
+    try t.expectEqualStrings("E03.mkv", manual.matched.get(sortKey(3)).?.video.?.rel_path);
+    try t.expectEqualStrings("E04.mkv", manual.matched.get(sortKey(6)).?.video.?.rel_path);
 }
 
 test "Bangumi season numbering maps incomplete sequels and fractional OVAs without inventing offsets" {

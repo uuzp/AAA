@@ -9,8 +9,19 @@ const overrides = @import("../io/overrides.zig");
 const cache = @import("../io/cache.zig");
 const api = @import("../services/api.zig");
 
-pub fn serve(io: std.Io, gpa: Allocator, cfg: *const config.AppConfig, port: u16) !void {
-    var ctx = Console{ .io = io, .gpa = gpa, .config = cfg };
+// 同一端口可能从不同目录启动，或用 -c 选择不同配置。此键只用于隔离浏览器偏好。
+fn profileKey(a: Allocator, cwd: []const u8, path: []const u8, cfg: *const config.AppConfig) ![]u8 {
+    const identity = try std.json.Stringify.valueAlloc(a, .{ cwd, path, cfg.base, cfg.anime, cfg.cache_dir, cfg.use_cn, cfg.offline }, .{});
+    defer a.free(identity);
+    return std.fmt.allocPrint(a, "{x}", .{std.hash.Wyhash.hash(0, identity)});
+}
+
+pub fn serve(io: std.Io, gpa: Allocator, cfg: *const config.AppConfig, port: u16, config_path: []const u8) !void {
+    const cwd = try std.process.currentPathAlloc(io, gpa);
+    defer gpa.free(cwd);
+    const profile = try profileKey(gpa, cwd, config_path, cfg);
+    defer gpa.free(profile);
+    var ctx = Console{ .io = io, .gpa = gpa, .config = cfg, .profile = profile };
     defer ctx.clear();
     try http.serve(io, gpa, port, &ctx);
 }
@@ -28,6 +39,7 @@ fn eq(a: []const u8, b: []const u8) bool {
 }
 
 const PreviewRequest = struct {
+    profile: ?[]const u8 = null,
     base: []const u8,
     anime: []const u8,
     use_cn: bool = true,
@@ -42,6 +54,7 @@ const Console = struct {
     io: std.Io,
     gpa: Allocator,
     config: *const config.AppConfig,
+    profile: []const u8,
     active: ?Review = null,
 
     fn clear(self: *Console) void {
@@ -75,6 +88,9 @@ const Console = struct {
                 const cfg = self.config;
                 const valid = if (app.validateRuntimePaths(self.io, a, cfg.base, cfg.anime)) |_| true else |_| false;
                 return json(a, .{
+                    .version = @import("../version.zig").string,
+                    .sep = Dir.path.sep_str,
+                    .profile = self.profile,
                     .base = cfg.base,
                     .anime = cfg.anime,
                     .configured = valid,
@@ -130,6 +146,10 @@ const Console = struct {
     }
 
     fn preview(self: *Console, a: Allocator, req: PreviewRequest) !http.Response {
+        // 旧页面不能把上个服务的目录和付费选项带进新配置。
+        if (req.profile) |key| {
+            if (!eq(key, self.profile)) return error.ConfigurationChanged;
+        } else if (req.llm) return error.ConfigurationChanged;
         if (req.base.len == 0 or req.anime.len == 0 or std.mem.findScalar(u8, req.base, 0) != null or std.mem.findScalar(u8, req.anime, 0) != null) return error.InvalidPathConfiguration;
         var cfg = self.config.*;
         cfg.offline = req.offline or cfg.offline;
@@ -146,16 +166,16 @@ const Console = struct {
             const key = try std.fmt.allocPrint(a, "web-{x}", .{std.hash.Wyhash.hash(0, cfg.base)});
             cfg.cache_dir = try Dir.path.join(a, &.{ cfg.cache_dir, key });
         }
-        var prior: ?*const cache.CacheData = null;
+        var prior: ?*const Review = null;
         if (req.previous) |token| {
             const old = if (self.active) |*p| p else return error.StalePreview;
             if (!eq(&old.token, token)) return error.StalePreview;
-            if (!cfg.rematch and old.offline == cfg.offline and old.use_cn == cfg.use_cn and eq(old.base, cfg.base)) prior = &old.data.?;
+            if (!cfg.rematch and old.offline == cfg.offline and old.use_cn == cfg.use_cn and eq(old.base, cfg.base)) prior = old;
         }
         var next = try Review.init(self.io, self.gpa, cfg.base, cfg.anime, cfg.offline, cfg.use_cn);
         errdefer next.deinit(self.gpa);
         try app.prepare(self.io, self.gpa, cfg, &next, prior);
-        const response = try json(a, .{ .token = &next.token, .items = next.items.items, .base = next.base, .anime = next.anime });
+        const response = try json(a, .{ .token = &next.token, .items = next.items.items, .base = next.base, .anime = next.anime, .offline = next.offline });
         self.clear();
         self.active = next;
         return response;
@@ -179,7 +199,7 @@ const Console = struct {
             }, .{}) };
         };
         var warning: ?[]const u8 = null;
-        if (!plan.offline) cache.saveCache(self.io, plan.cache_path, &plan.data.?) catch |err| {
+        if (!plan.offline) cache.store.saveIfCurrent(self.io, plan.cache_path, &plan.data.?, plan.cache_snapshot) catch |err| {
             warning = @errorName(err);
         };
         return json(a, .{ .linked = output.linked, .copied = output.copied, .skipped = output.existing - existing, .cache_warning = warning });
@@ -208,14 +228,29 @@ test "web preview does not write or reveal credentials; stale and replayed selec
     var cfg = try config.loadFromFile(t.io, t.allocator, path, "must-never-appear");
     defer config.deinit(&cfg, t.allocator);
     cfg.offline = true;
-    var ctx = Console{ .io = t.io, .gpa = t.allocator, .config = &cfg };
+    const profile = try profileKey(a, "cwd", path, &cfg);
+    try t.expectEqualStrings(profile, try profileKey(a, "cwd", path, &cfg));
+    try t.expect(!eq(profile, try profileKey(a, "another-cwd", path, &cfg)));
+    try t.expect(!eq(profile, try profileKey(a, "cwd", "other.toml", &cfg)));
+    var ctx = Console{ .io = t.io, .gpa = t.allocator, .config = &cfg, .profile = profile };
     defer ctx.clear();
     const info = try ctx.handle(a, .GET, "/api/info", "");
     try t.expect(std.mem.find(u8, info.body, "must-never-appear") == null);
+    const metadata = try std.json.parseFromSliceLeaky(std.json.Value, a, info.body, .{});
+    try t.expectEqualStrings(@import("../version.zig").string, metadata.object.get("version").?.string);
+    try t.expectEqualStrings(Dir.path.sep_str, metadata.object.get("sep").?.string);
+    try t.expectEqualStrings(profile, metadata.object.get("profile").?.string);
     try t.expectEqual(.bad_request, (try ctx.handle(a, .POST, "/api/search", "{}")).status);
-    var input = PreviewRequest{ .base = cfg.base, .anime = cfg.anime };
+    var input = PreviewRequest{ .base = cfg.base, .anime = cfg.anime, .llm = true };
+    try t.expectError(error.ConfigurationChanged, ctx.preview(a, input));
+    input.profile = "previous-profile";
+    try t.expectError(error.ConfigurationChanged, ctx.preview(a, input));
+    input.profile = profile;
+    input.llm = false;
     const initial = try ctx.preview(a, input);
     try t.expect(std.mem.find(u8, initial.body, "must-never-appear") == null);
+    // The service's --offline flag overrides even a client which requested online mode.
+    try t.expect(std.mem.find(u8, initial.body, "\"offline\":true") != null);
     try t.expectError(error.FileNotFound, tmp.dir.access(t.io, "out", .{}));
     const token = ctx.active.?.token;
     input.previous = &token;
