@@ -1,6 +1,7 @@
 const std = @import("std");
 
 const api = @import("../../services/api.zig");
+const log = @import("../log.zig");
 const model = @import("model.zig");
 const scan = @import("../scan.zig");
 const util = @import("../util.zig");
@@ -294,7 +295,7 @@ fn isSubtitleExt(ext: []const u8, subtitle_exts: []const []const u8) bool {
 
 /// 将本地文件（视频/字幕）与 Bangumi episodes 尽量匹配。
 ///
-/// 策略：优先根据文件名抽取的集号进行确定匹配；未匹配到的文件留给后续兜底分配。
+/// 策略：手动指定文件优先，其次是文件名中的集号，最后才做自然排序兜底。
 pub fn matchFilesToEpisodes(
     alloc: std.mem.Allocator,
     episodes: []api.Episode,
@@ -311,8 +312,29 @@ pub fn matchFilesToEpisodes(
     try result.matched.ensureTotalCapacity(@intCast(episodes.len));
     for (episodes) |ep| result.matched.putAssumeCapacity(sortKey(ep.sort), .{});
 
+    // 先占用手动指定的集号，不能让扫描顺序或文件名字典序改变手动结果。
+    for (localFiles, 0..) |f, idx| {
+        const num = f.manual_episode orelse continue;
+        const m = result.matched.getPtr(sortKey(num)) orelse {
+            log.err("手动指定的集号不存在: {s} -> {d}\n", .{ f.rel_path, num });
+            return error.ManualEpisodeNotFound;
+        };
+        if (isVideoExt(f.ext, videoExts)) {
+            if (m.video) |other| {
+                log.err("两个视频手动指定了同一集 {d}: {s} 和 {s}\n", .{ num, other.rel_path, f.rel_path });
+                return error.DuplicateManualVideo;
+            }
+            m.video = f;
+        } else if (isSubtitleExt(f.ext, subtitleExts)) {
+            try m.subs.append(alloc, f);
+        } else return error.UnsupportedManualFile;
+        result.status[idx] = .matched;
+        result.has_exact_match = true;
+    }
+
     // 按集号直接查询；文件名只解析一次，不再为每集扫描整份文件列表。
     for (localFiles, 0..) |f, idx| {
+        if (f.manual_episode != null) continue;
         const num = extractEpisodeNumber(f.name_only) orelse continue;
         const m = result.matched.getPtr(sortKey(num)) orelse {
             result.status[idx] = .unknown_number;
@@ -320,7 +342,7 @@ pub fn matchFilesToEpisodes(
         };
         if (isVideoExt(f.ext, videoExts)) {
             // 相同集号的不同压制版本不可兜底分到其它集。稳定选一个，其余保留原名。
-            if (m.video == null or naturalLessThan({}, f, m.video.?)) m.video = f;
+            if (m.video == null or (m.video.?.manual_episode == null and naturalLessThan({}, f, m.video.?))) m.video = f;
         } else if (isSubtitleExt(f.ext, subtitleExts)) {
             try m.subs.append(alloc, f);
         } else continue;
@@ -422,14 +444,24 @@ fn buildEpisodeCache(
                 info.video_src = try alloc.dupe(u8, video.rel_path);
                 info.video_dst = try destination(alloc, video.rel_path, base, video.ext);
             }
-            for (m.subs.items) |sub| {
+            for (m.subs.items, 0..) |sub, index| {
                 const filename = std.Io.Dir.path.basename(sub.rel_path);
                 const stem = if (m.video) |video| video.name_only else "";
                 const suffix = getSubtitleSuffix(filename, stem);
-                const src = try alloc.dupe(u8, sub.rel_path);
-                errdefer alloc.free(src);
                 const dst = try destination(alloc, sub.rel_path, base, suffix);
                 errdefer alloc.free(dst);
+                // 手动字幕排在自动字幕之前。仅在最终文件名冲突时保留手动项，
+                // 其他语言、格式或子目录下的字幕仍可同时匹配。
+                if (manualSubtitleClaims(m.subs.items[0..index], &info, dst)) {
+                    if (sub.manual_episode != null) {
+                        log.err("手动指定的字幕目标重名: {s} -> {s}\n", .{ sub.rel_path, dst });
+                        return error.DuplicateManualSubtitle;
+                    }
+                    alloc.free(dst);
+                    continue;
+                }
+                const src = try alloc.dupe(u8, sub.rel_path);
+                errdefer alloc.free(src);
                 if (info.subtitles.contains(src)) return error.DuplicateSubtitle;
                 try info.subtitles.put(src, dst);
             }
@@ -444,6 +476,17 @@ fn buildEpisodeCache(
         }
     }
     return result;
+}
+
+fn manualSubtitleClaims(previous: []const LocalFileInfo, info: *const CachedEpisodeInfo, dst: []const u8) bool {
+    for (previous) |other| {
+        if (other.manual_episode == null) break;
+        const earlier = info.subtitles.get(other.rel_path).?;
+        if (@import("builtin").os.tag == .windows) {
+            if (std.ascii.eqlIgnoreCase(earlier, dst)) return true;
+        } else if (std.mem.eql(u8, earlier, dst)) return true;
+    }
+    return false;
 }
 
 fn destination(alloc: std.mem.Allocator, src: []const u8, base: []const u8, suffix: []const u8) ![]u8 {
@@ -611,4 +654,58 @@ fn testMatchAllocations(alloc: std.mem.Allocator) !void {
 
 test "duplicate encodes never fill another episode and matching handles allocation failures" {
     try std.testing.checkAllAllocationFailures(std.testing.allocator, testMatchAllocations, .{});
+}
+
+fn manualFile(name: []const u8, num: f64) LocalFileInfo {
+    var file = testFile(name);
+    file.manual_episode = num;
+    return file;
+}
+
+test "manual video and subtitles win over automatic candidates in either scan order" {
+    const alloc = std.testing.allocator;
+    var episodes: api.EpisodeList = .empty;
+    defer episodes.deinit(alloc);
+    try episodes.appendSlice(alloc, &.{
+        .{ .sort = 1, .name = "开场" },
+        .{ .sort = 1.5, .name = "插曲" },
+        .{ .sort = 2, .name = "终章" },
+    });
+    var files = [_]LocalFileInfo{
+        testFile("Auto.E1.5.mkv"),
+        testFile("Auto.E1.5.zh.ass"),
+        testFile("Auto.E1.5.ja.ass"),
+        manualFile("Wrong.E02.mkv", 1.5),
+        manualFile("Wrong.E02.zh.ass", 1.5),
+        manualFile("Wrong.E02.en.srt", 1.5),
+        testFile("Unnumbered.mp4"),
+    };
+    for (0..2) |_| {
+        std.mem.reverse(LocalFileInfo, &files);
+        var info = try buildTempSeasonInfoForRename(alloc, 1, "测试", episodes, &files, &util.default_video_exts, &util.default_subtitle_exts, "E");
+        defer info.deinit(alloc);
+        const ep = info.episodes.get("E1.5").?;
+        try std.testing.expectEqualStrings("Wrong.E02.mkv", ep.video_src.?);
+        try std.testing.expectEqualStrings("E1.5 - 插曲.mkv", ep.video_dst.?);
+        try std.testing.expectEqualStrings("E1.5 - 插曲.zh.ass", ep.subtitles.get("Wrong.E02.zh.ass").?);
+        try std.testing.expectEqualStrings("E1.5 - 插曲.en.srt", ep.subtitles.get("Wrong.E02.en.srt").?);
+        try std.testing.expectEqualStrings("E1.5 - 插曲.ja.ass", ep.subtitles.get("Auto.E1.5.ja.ass").?);
+        try std.testing.expect(!ep.subtitles.contains("Auto.E1.5.zh.ass"));
+        try std.testing.expectEqualStrings("Unnumbered.mp4", info.episodes.get("E1").?.video_src.?);
+        try std.testing.expectEqual(null, info.episodes.get("E2").?.video_src);
+        try std.testing.expectEqual(0, info.episodes.get("E2").?.subtitles.count());
+    }
+}
+
+test "manual episode conflicts and unknown numbers fail without discarding the assignment" {
+    const alloc = std.testing.allocator;
+    var episodes = [_]api.Episode{.{ .sort = 1, .name = "第一话" }};
+    var files = [_]LocalFileInfo{ manualFile("first.mkv", 1), manualFile("second.mp4", 1) };
+    try std.testing.expectError(error.DuplicateManualVideo, matchFilesToEpisodes(alloc, &episodes, &files, &util.default_video_exts, &util.default_subtitle_exts));
+    for ([_][]const u8{ "other.mkv", "other.srt" }) |name| {
+        files[1] = manualFile(name, 1.5);
+        try std.testing.expectError(error.ManualEpisodeNotFound, matchFilesToEpisodes(alloc, &episodes, &files, &util.default_video_exts, &util.default_subtitle_exts));
+    }
+    files = .{ manualFile("first.zh.ass", 1), manualFile("second.zh.ass", 1) };
+    try std.testing.expectError(error.DuplicateManualSubtitle, buildEpisodeCacheFromLocalFiles(alloc, &episodes, &files, &util.default_video_exts, &util.default_subtitle_exts, 1));
 }

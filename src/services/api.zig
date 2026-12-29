@@ -397,6 +397,30 @@ fn valueAsF64(v: std.json.Value) ?f64 {
     };
 }
 
+/// 手动指定条目只查询详情，不再用名称搜索或让 LLM 重新选择。
+pub fn getSeasonById(io: std.Io, alloc: std.mem.Allocator, id: i32, use_cn: bool) !Season {
+    if (id <= 0) return error.InvalidSubjectId;
+    var url_buf: [64]u8 = undefined;
+    const url = try std.fmt.bufPrint(&url_buf, "https://api.bgm.tv/v0/subjects/{d}", .{id});
+    var client = std.http.Client{ .io = io, .allocator = alloc };
+    defer client.deinit();
+    const body = try fetchBangumi(&client, url, null);
+    defer alloc.free(body);
+    return parseSubjectById(alloc, body, id, use_cn);
+}
+
+fn parseSubjectById(alloc: std.mem.Allocator, body: []const u8, id: i32, use_cn: bool) !Season {
+    var parsed = try std.json.parseFromSlice(std.json.Value, alloc, body, .{});
+    defer parsed.deinit();
+    if (parsed.value != .object) return error.InvalidBangumiSubject;
+    const subject = parsed.value.object;
+    const actual = subject.get("id") orelse return error.InvalidBangumiSubject;
+    if (actual != .integer or actual.integer != id) return error.SubjectIdMismatch;
+    const kind = subject.get("type") orelse return error.InvalidBangumiSubject;
+    if (kind != .integer or kind.integer != 2) return error.SubjectNotAnime;
+    return try seasonFromSubject(alloc, subject, use_cn) orelse error.InvalidBangumiSubject;
+}
+
 /// 通过 Bangumi 搜索获取一个最匹配的 Season。
 ///
 /// - term：搜索关键词（建议包含季信息，如 "Season 2"/"S2"）
@@ -518,18 +542,21 @@ pub fn getSeason(io: std.Io, alloc: std.mem.Allocator, term: []const u8, use_cn:
     };
 
     log.print("    [API] 选择最佳匹配（得分: {}）\n", .{best_score});
+    return seasonFromSubject(alloc, selected, use_cn);
+}
 
+/// 搜索和条目详情共用语言选择与字段解析，返回值不借用 JSON 内存。
+fn seasonFromSubject(alloc: std.mem.Allocator, selected: std.json.ObjectMap, use_cn: bool) !?Season {
     const id_val = selected.get("id") orelse return null;
     const id_i64 = valueAsI64(id_val) orelse return null;
     const id_int = std.math.cast(i32, id_i64) orelse return null;
     if (id_int <= 0) return null;
 
     const name_val_v = selected.get("name") orelse return null;
-    const name_cn_val_v = selected.get("name_cn") orelse name_val_v;
-    const name_val = valueAsString(name_val_v) orelse return null;
-    const name_cn_val = valueAsString(name_cn_val_v);
-
-    const chosen: []const u8 = if (use_cn and name_cn_val != null and name_cn_val.?.len > 0) name_cn_val.? else name_val;
+    const original = std.mem.trim(u8, valueAsString(name_val_v) orelse return null, &std.ascii.whitespace);
+    const chinese = if (selected.get("name_cn")) |cn| std.mem.trim(u8, valueAsString(cn) orelse "", &std.ascii.whitespace) else "";
+    const chosen = if (use_cn and chinese.len > 0) chinese else original;
+    if (chosen.len == 0) return null;
     const name_copy = try jsonStringDup(alloc, chosen);
     errdefer alloc.free(name_copy);
 
@@ -561,6 +588,35 @@ pub fn getSeason(io: std.Io, alloc: std.mem.Allocator, term: []const u8, use_cn:
         .eps = eps_count,
         .score = rating_score,
     };
+}
+
+test "manual subject ID: check identity and animation type, prefer Chinese with original fallback" {
+    const t = std.testing;
+    const body =
+        \\{"id":42,"type":2,"name":"原題","name_cn":"中文名","platform":"TV","eps":12,"rating":{"score":8.5}}
+    ;
+    const cn = try parseSubjectById(t.allocator, body, 42, true);
+    defer deinitSeason(t.allocator, cn);
+    try t.expectEqualStrings("中文名", cn.name);
+    try t.expectEqualStrings("TV", cn.platform);
+    try t.expectEqual(12, cn.eps);
+    try t.expectEqual(8.5, cn.score);
+    const original = try parseSubjectById(t.allocator, body, 42, false);
+    defer deinitSeason(t.allocator, original);
+    try t.expectEqualStrings("原題", original.name);
+    const no_cn = try parseSubjectById(t.allocator,
+        \\{"id":42,"type":2,"name":"原題","name_cn":" "}
+    , 42, true);
+    defer deinitSeason(t.allocator, no_cn);
+    try t.expectEqualStrings("原題", no_cn.name);
+    try t.expectError(error.SubjectIdMismatch, parseSubjectById(t.allocator, body, 43, true));
+    try t.expectError(error.SubjectNotAnime, parseSubjectById(t.allocator,
+        \\{"id":42,"type":1,"name":"书籍"}
+    , 42, true));
+    try t.expectError(error.InvalidBangumiSubject, parseSubjectById(t.allocator,
+        \\{"id":42,"type":2,"name":"  "}
+    , 42, true));
+    try t.expectError(error.InvalidSubjectId, getSeasonById(t.io, t.allocator, 0, true));
 }
 
 /// 获取某个 Season 的所有 episodes 列表（会处理分页）。

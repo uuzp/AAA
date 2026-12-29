@@ -59,6 +59,20 @@ Each top-level input folder represents a series. AAA recognizes season directori
 
 ---
 
+## Preview, manual corrections and missing episodes
+
+```sh
+./zig-out/bin/aaa --dry-run
+./zig-out/bin/aaa -n --overrides ./overrides.json
+./zig-out/bin/aaa --overrides ./overrides.json
+```
+
+Preview (`--dry-run`, `--preview`, or `-n`) lists planned destinations, existing files, and name collisions. It writes no output, cache or log. It can still query Bangumi and, if configured, OpenRouter. The actual run scans again and never replaces existing files.
+
+Copy [overrides.example.json](overrides.example.json) and use exact, case-sensitive work item keys from the preview (e.g. `Demo`, `Demo/S02`, or `Demo::S2`). The optional `subject_id` selects a Bangumi anime before automatic lookup. Under `episodes`, map paths relative to the work item to episode numbers, including fractional values. Specify subtitles separately. CLI paths are relative to the working directory. Only runs with `--overrides` use the corrections. Invalid rules stop the run; previous output is not rolled back.
+
+Missing episodes are regular entries in the Bangumi list without a matched video, including subtitle-only entries and potentially unaired episodes. Specials are excluded. Items without usable episode metadata are reported separately.
+
 ## LLM (optional)
 
 If automatic parsing is uncertain, AAA can call OpenRouter's Chat Completions API to help extract or validate series names. To enable this, set the `OPENROUTER_API_KEY` environment variable before running.

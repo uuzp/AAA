@@ -41,6 +41,21 @@ pub const loadCache = store.loadCache;
 pub const saveYamlCache = store.saveYamlCache;
 pub const loadYamlCache = store.loadYamlCache;
 
+/// 只报告 Bangumi 正片列表中没有对应视频的集号，不根据总数猜测未播集数。
+/// 只有字幕也算缺集。调用方负责释放返回的切片。
+pub fn missingEpisodes(alloc: std.mem.Allocator, info: CachedSeasonInfo) ![]f64 {
+    var missing: std.ArrayList(f64) = .empty;
+    errdefer missing.deinit(alloc);
+    var it = info.episodes.iterator();
+    while (it.next()) |entry| {
+        if (!std.mem.startsWith(u8, entry.key_ptr.*, "E")) continue;
+        const episode = entry.value_ptr;
+        if (episode.video_src == null) try missing.append(alloc, episode.bangumi_sort);
+    }
+    std.mem.sort(f64, missing.items, {}, std.sort.asc(f64));
+    return missing.toOwnedSlice(alloc);
+}
+
 /// 用一季的 Bangumi 数据 + 本地扫描结果更新 seasons_cache。
 ///
 /// 行为：
@@ -82,4 +97,31 @@ pub fn updateCache(
 test {
     _ = store;
     _ = matcher;
+}
+
+test "missing episodes are sorted, include subtitle-only entries and exclude specials" {
+    const alloc = std.testing.allocator;
+    var episodes: api.EpisodeList = .empty;
+    defer episodes.deinit(alloc);
+    try episodes.appendSlice(alloc, &.{
+        .{ .sort = 10, .name = "十" },
+        .{ .sort = 2, .name = "二" },
+        .{ .sort = 1.5, .name = "一点五" },
+        .{ .sort = 1, .name = "一" },
+    });
+    var files = [_]scan.LocalFileInfo{
+        .{ .rel_path = "video.mkv", .full_path = "video.mkv", .name_only = "video", .ext = ".mkv", .manual_episode = 2 },
+        .{ .rel_path = "sub.ass", .full_path = "sub.ass", .name_only = "sub", .ext = ".ass", .manual_episode = 1.5 },
+    };
+    var main = try buildTempSeasonInfoForRename(alloc, 1, "测试", episodes, &files, &.{".mkv"}, &.{".ass"}, "E");
+    defer main.deinit(alloc);
+    const missing = try missingEpisodes(alloc, main);
+    defer alloc.free(missing);
+    try std.testing.expectEqualSlices(f64, &.{ 1, 1.5, 10 }, missing);
+
+    var specials = try buildTempSeasonInfoForRename(alloc, 1, "测试", episodes, &.{}, &.{".mkv"}, &.{".ass"}, "SP");
+    defer specials.deinit(alloc);
+    const skipped = try missingEpisodes(alloc, specials);
+    defer alloc.free(skipped);
+    try std.testing.expectEqual(0, skipped.len);
 }

@@ -11,6 +11,7 @@ pub const WorkItem = scan.WorkItem;
 pub const LlmNameMap = std.StringHashMap([]const u8);
 
 pub const ResolveSource = enum {
+    manual,
     cache,
     api,
     api_llm_override,
@@ -42,6 +43,7 @@ pub const RunSummary = struct {
     total: usize = 0,
     resolved: usize = 0,
     skipped: usize = 0,
+    manual_hits: usize = 0,
     cache_hits: usize = 0,
     api_hits: usize = 0,
     api_llm_overrides: usize = 0,
@@ -55,6 +57,7 @@ pub const RunSummary = struct {
         if (result.season != null) {
             self.resolved += 1;
             switch (result.source.?) {
+                .manual => self.manual_hits += 1,
                 .cache => self.cache_hits += 1,
                 .api => self.api_hits += 1,
                 .api_llm_override => self.api_llm_overrides += 1,
@@ -73,7 +76,7 @@ pub const RunSummary = struct {
 
     pub fn print(self: RunSummary) void {
         log.print("\n[SUMMARY] 条目总数: {}，成功解析: {}，跳过: {}\n", .{ self.total, self.resolved, self.skipped });
-        log.print("[SUMMARY] 解析来源: cache={}，api={}，api+llm纠偏={}，llm兜底={}\n", .{ self.cache_hits, self.api_hits, self.api_llm_overrides, self.llm_fallback_hits });
+        log.print("[SUMMARY] 解析来源: 手动指定={}，cache={}，api={}，api+llm纠偏={}，llm兜底={}\n", .{ self.manual_hits, self.cache_hits, self.api_hits, self.api_llm_overrides, self.llm_fallback_hits });
         log.print("[SUMMARY] 跳过原因: 空查询={}，LLM提取失败={}，其他未命中={}\n", .{ self.empty_search_term_skips, self.llm_extract_failed_skips, self.unresolved_skips });
     }
 };
@@ -121,16 +124,31 @@ fn upsertWorkItemCacheEntry(
     }
 }
 
-fn seasonFromCacheEntry(alloc: std.mem.Allocator, entry: cache.WorkItemCacheEntry) !api.Season {
-    const name = try alloc.dupe(u8, entry.bangumi_season_name);
+fn seasonFromCache(alloc: std.mem.Allocator, id: i32, title: []const u8) !api.Season {
+    const name = try alloc.dupe(u8, title);
     errdefer alloc.free(name);
     return .{
-        .id = entry.bangumi_season_id,
+        .id = id,
         .name = name,
         .platform = try alloc.dupe(u8, "Unknown"),
         .eps = 0,
         .score = 0.0,
     };
+}
+
+/// 只借用已确认 ID 和语言的标题。旧缓存语言未知时不能将它当作指定语言。
+fn cachedManualTitle(data: *const cache.CacheData, key: []const u8, id: i32, use_cn: bool) ?[]const u8 {
+    var buf: [16]u8 = undefined;
+    const id_str = std.fmt.bufPrint(&buf, "{d}", .{id}) catch unreachable;
+    if (data.seasons.get(id_str)) |s| {
+        if (s.bangumi_season_id == id and s.use_cn == use_cn and s.bangumi_season_name.len != 0)
+            return s.bangumi_season_name;
+    }
+    if (data.work_items.get(key)) |entry| {
+        if (entry.bangumi_season_id == id and entry.use_cn == use_cn and entry.bangumi_season_name.len != 0)
+            return entry.bangumi_season_name;
+    }
+    return null;
 }
 
 fn llmLookupLabel(wi: WorkItem) []const u8 {
@@ -163,13 +181,44 @@ pub fn resolveSeasonForWorkItem(
     cache_data: *cache.CacheData,
     llm_name_map: *LlmNameMap,
 ) !ResolveResult {
+    return resolveWithSubjectLookup(io, alloc, cfg, wi, cache_data, llm_name_map, api.getSeasonById);
+}
+
+fn resolveWithSubjectLookup(
+    io: std.Io,
+    alloc: std.mem.Allocator,
+    cfg: config.AppConfig,
+    wi: WorkItem,
+    cache_data: *cache.CacheData,
+    llm_name_map: *LlmNameMap,
+    comptime lookup: anytype,
+) !ResolveResult {
+    // 规则只覆盖本次解析，不更新自动匹配映射。移除规则后仍可使用原映射。
+    if (cfg.overrides.subject(wi.key)) |id| {
+        const season = if (cachedManualTitle(cache_data, wi.key, id, cfg.use_cn)) |title|
+            try seasonFromCache(alloc, id, title)
+        else
+            lookup(io, alloc, id, cfg.use_cn) catch |err| {
+                const reason = switch (err) {
+                    error.SubjectNotAnime => "该条目不是动画",
+                    error.SubjectIdMismatch => "返回的条目 ID 不符",
+                    error.InvalidBangumiSubject => "条目信息不完整",
+                    else => @errorName(err),
+                };
+                log.err("手动指定的 Bangumi 条目无法使用: {s} → ID={d} ({s})，未回退自动匹配\n", .{ wi.key, id, reason });
+                return err;
+            };
+        log.print("  [MANUAL] 手动指定: ID={d}，名称={s}\n", .{ id, season.name });
+        return .{ .season = season, .source = .manual };
+    }
+
     if (cache_data.work_items.get(wi.key)) |entry| {
         if ((entry.use_cn == null or entry.use_cn == cfg.use_cn) and
             (entry.search_term.len == 0 or std.mem.eql(u8, wi.search_term, entry.search_term)))
         {
             log.print("  [CACHE] 从缓存获取: ID={}, 名称={s}\n", .{ entry.bangumi_season_id, entry.bangumi_season_name });
             return .{
-                .season = try seasonFromCacheEntry(alloc, entry),
+                .season = try seasonFromCache(alloc, entry.bangumi_season_id, entry.bangumi_season_name),
                 .source = .cache,
             };
         }
@@ -364,4 +413,60 @@ test "resolveSeasonForWorkItem returns cached season without touching network" {
     try std.testing.expectEqual(ResolveSource.cache, result.source.?);
     try std.testing.expectEqual(@as(i32, 42), result.season.?.id);
     try std.testing.expectEqualStrings("缓存命中番剧", result.season.?.name);
+}
+
+test "manual subject ID overrides a stale match without replacing the automatic mapping" {
+    const t = std.testing;
+    const alloc = t.allocator;
+    var data = cache.CacheData.init(alloc);
+    defer data.deinit(alloc);
+    var llm_names = LlmNameMap.init(alloc);
+    defer deinitLlmNameMap(alloc, &llm_names);
+    const wi = try makeWorkItem(alloc, "");
+    defer wi.deinit(alloc);
+    try upsertWorkItemCacheEntry(alloc, &data, wi, 7, "旧名称", true);
+    try data.seasons.put(try alloc.dupe(u8, "42"), .{
+        .bangumi_season_id = 42,
+        .bangumi_season_name = try alloc.dupe(u8, "指定名称"),
+        .use_cn = true,
+        .total_bangumi_episodes = 0,
+        .episodes = std.StringHashMap(cache.CachedEpisodeInfo).init(alloc),
+    });
+    var rules = try @import("../io/overrides.zig").parse(alloc,
+        \\{"demo-key":{"subject_id":42}}
+    );
+    defer rules.deinit(alloc);
+    var cfg = testConfig();
+    cfg.overrides = rules;
+    var chosen = try resolveSeasonForWorkItem(std.Io.failing, alloc, cfg, wi, &data, &llm_names);
+    defer chosen.deinit(alloc);
+    try t.expectEqual(ResolveSource.manual, chosen.source.?);
+    try t.expectEqual(42, chosen.season.?.id);
+    try t.expectEqualStrings("指定名称", chosen.season.?.name);
+    try t.expect(!chosen.cache_updated and !chosen.used_llm);
+    var summary: RunSummary = .{};
+    summary.record(chosen);
+    try t.expectEqual(1, summary.manual_hits);
+    try t.expectEqual(0, summary.cache_hits);
+    try t.expectEqual(1, summary.resolved);
+
+    try t.expect(cachedManualTitle(&data, wi.key, 42, false) == null);
+    try t.expectEqualStrings("旧名称", cachedManualTitle(&data, wi.key, 7, true).?);
+    data.seasons.getPtr("42").?.use_cn = null;
+    try t.expect(cachedManualTitle(&data, wi.key, 42, true) == null);
+    // 断网且无同语言缓存时必须报错，不能悄悄回到旧条目 7。
+    const offline = struct {
+        fn lookup(_: std.Io, _: std.mem.Allocator, id: i32, use_cn: bool) anyerror!api.Season {
+            try std.testing.expectEqual(42, id);
+            try std.testing.expect(use_cn);
+            return error.NetworkDown;
+        }
+    };
+    try t.expectError(error.NetworkDown, resolveWithSubjectLookup(t.io, alloc, cfg, wi, &data, &llm_names, offline.lookup));
+    cfg.overrides = .{};
+    var restored = try resolveSeasonForWorkItem(std.Io.failing, alloc, cfg, wi, &data, &llm_names);
+    defer restored.deinit(alloc);
+    try t.expectEqual(ResolveSource.cache, restored.source.?);
+    try t.expectEqual(7, restored.season.?.id);
+    try t.expectEqualStrings("旧名称", restored.season.?.name);
 }

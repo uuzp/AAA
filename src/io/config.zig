@@ -3,6 +3,8 @@ const std = @import("std");
 /// config模块：负责从config.toml读取和生成配置
 /// 包括LLM请求地址、APIkey、提示词、输入输出文件夹路径、启动参数等
 pub const AppConfig = struct {
+    dry_run: bool = false,
+    overrides: @import("overrides.zig").Overrides = .{},
     base: []const u8, // 源目录
     anime: []const u8, // 输出目录
     cache_dir: []const u8, // 缓存目录
@@ -33,7 +35,9 @@ const DEFAULT_PROMPT_TEMPLATE =
 ;
 
 pub const CliOptions = struct {
-    config_path: []const u8,
+    config_path: []const u8 = default_config_path,
+    dry_run: bool = false,
+    overrides_path: ?[]const u8 = null,
 };
 
 pub const default_config_path = "config.toml";
@@ -197,27 +201,43 @@ fn getDefault(alloc: std.mem.Allocator, env_key: []const u8) !AppConfig {
     return cfg;
 }
 
-/// 解析启动参数，只接受配置文件路径。
-///
-/// 支持：
-/// - 无参数：默认读取当前目录的 config.toml
-/// - `--config path` / `-c path`
-/// - 单个位置参数作为配置文件路径
+/// 预览和纠错选项可以放在配置路径之前或之后。
 pub fn parseCliOptions(args: []const [:0]const u8) !CliOptions {
-    if (args.len <= 1) return .{ .config_path = default_config_path };
-    const arg = args[1];
-    if (std.mem.eql(u8, arg, "--help") or std.mem.eql(u8, arg, "-h")) return error.ShowUsage;
-    const flag = std.mem.eql(u8, arg, "--config") or std.mem.eql(u8, arg, "-c");
-    const index: usize = if (flag) 2 else 1;
-    if (args.len <= index or args[index].len == 0) return error.MissingConfigPath;
-    if (args.len != index + 1 or args[index][0] == '-') return error.UnexpectedArgument;
-    return .{ .config_path = args[index] };
+    var options: CliOptions = .{};
+    var has_config = false;
+    var i: usize = 1;
+    while (i < args.len) : (i += 1) {
+        const arg = args[i];
+        if (std.mem.eql(u8, arg, "--help") or std.mem.eql(u8, arg, "-h")) return error.ShowUsage;
+        if (std.mem.eql(u8, arg, "--dry-run") or std.mem.eql(u8, arg, "--preview") or std.mem.eql(u8, arg, "-n")) {
+            options.dry_run = true;
+            continue;
+        }
+        if (std.mem.eql(u8, arg, "--overrides")) {
+            if (options.overrides_path != null) return error.UnexpectedArgument;
+            i += 1;
+            if (i >= args.len or args[i].len == 0 or args[i][0] == '-') return error.MissingOverridesPath;
+            options.overrides_path = args[i];
+            continue;
+        }
+        if (has_config) return error.UnexpectedArgument;
+        if (std.mem.eql(u8, arg, "--config") or std.mem.eql(u8, arg, "-c")) {
+            i += 1;
+            if (i >= args.len) return error.MissingConfigPath;
+        }
+        if (args[i].len == 0) return error.MissingConfigPath;
+        if (args[i][0] == '-') return error.UnexpectedArgument;
+        has_config = true;
+        options.config_path = args[i];
+    }
+    return options;
 }
 
 /// 释放 `AppConfig` 内所有由 `alloc` 分配的字段。
 ///
 /// 注意：`AppConfig` 内的字符串、字符串数组均为 owned memory。
 pub fn deinit(cfg: *AppConfig, alloc: std.mem.Allocator) void {
+    cfg.overrides.deinit(alloc);
     alloc.free(cfg.base);
     alloc.free(cfg.anime);
     alloc.free(cfg.cache_dir);
@@ -509,4 +529,19 @@ test "config resolves paths, keeps quoted brackets in arrays and rejects incompl
     }
     try tmp.dir.writeFile(t.io, .{ .sub_path = "config.toml", .data = "[specials]\nfolders = [\"../input\"]" });
     try t.expectError(error.InvalidSpecialFolder, loadFromFile(t.io, alloc, path, ""));
+}
+
+test "preview and override flags combine with existing CLI forms" {
+    const t = std.testing;
+    for ([_][:0]const u8{ "-n", "--dry-run", "--preview" }) |arg| {
+        const opts = try parseCliOptions(&.{ "aaa", arg, "--overrides", "rules.json", "-c", "custom.toml" });
+        try t.expect(opts.dry_run);
+        try t.expectEqualStrings("rules.json", opts.overrides_path.?);
+        try t.expectEqualStrings("custom.toml", opts.config_path);
+    }
+    const opts = try parseCliOptions(&.{ "aaa", "custom.toml", "-n" });
+    try t.expect(opts.dry_run);
+    try t.expectEqualStrings("custom.toml", opts.config_path);
+    try t.expectError(error.MissingOverridesPath, parseCliOptions(&.{ "aaa", "--overrides", "-n" }));
+    try t.expectError(error.UnexpectedArgument, parseCliOptions(&.{ "aaa", "--overrides", "a.json", "--overrides", "b.json" }));
 }

@@ -14,6 +14,7 @@ pub const LocalFileInfo = struct {
     name_only: []const u8,
     ext: []const u8,
     full_path: []const u8,
+    manual_episode: ?f64 = null,
 
     /// 释放 LocalFileInfo 内部的 owned 字符串。
     pub fn deinit(self: LocalFileInfo, alloc: std.mem.Allocator) void {

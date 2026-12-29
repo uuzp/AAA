@@ -68,6 +68,25 @@ zig build run -- --config .\config.toml
 .\zig-out\bin\aaa.exe .\config.toml
 ```
 
+### 预览、纠错和缺集检测
+
+```powershell
+# 首先检查每个源文件对应的目标路径、已有文件和本轮重名
+.\zig-out\bin\aaa.exe --dry-run
+
+# 按预览中的“处理”条目键填好纠错文件，再预览
+.\zig-out\bin\aaa.exe -n --overrides .\overrides.json
+
+# 核对无误后去掉 -n，正式整理
+.\zig-out\bin\aaa.exe --overrides .\overrides.json
+```
+
+- `--dry-run`（也可用 `--preview` 或 `-n`）不创建目录、链接或副本，不更新缓存或写日志。仍可能查询 Bangumi，以及已启用的 OpenRouter。正式运行会重新扫描，已有目标始终跳过，预览不保证写入权限或剩余空间。
+- 可复制 [overrides.example.json](overrides.example.json) 为 `overrides.json` 后修改。只有传入 `--overrides` 才应用；命令行路径相对当前工作目录。键按预览原样填写，区分大小写，Windows 路径分隔符可写成 `/`。独立目录用 `Demo`，季目录用 `Demo/S02`，同目录多季拆分用 `Demo::S2`。
+- `subject_id` 是 Bangumi 动画条目 ID，优先于自动识别。`episodes` 的键是相对当前处理目录的文件路径，值为 Bangumi 集号（可以是小数）；视频和字幕分别指定。示例把 Demo 指定为《葬送的芙莉莲》，把标成第 2 集的视频和对应字幕指定为第 3 集。两类规则可单独使用。
+- 手动集号优先匹配。条目或路径不存在、集号不在列表内、两个手动视频抢同一集等情况会报错。正式整理按条目依次写入，报错不会撤销此前的输出。移除规则也不会删除已有文件。
+- 每个处理单元按 Bangumi 正片列表（失败时用缓存）列出未匹配到视频的集号。只有字幕也算缺集；特典不计入。尚未播出但已收录的集数也可能列出。没有剧集信息时记为未核对。
+
 ### 配置项
 
 参见[配置示例](config.example.toml)：
