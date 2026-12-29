@@ -503,7 +503,14 @@ function renderDetail() {
             '</span><button id="gaps">查看详情' +
             icon("right") +
             "</button></div>"
-          : "") +
+          : !v.episodes.length
+            ? '<div class="notice info">' +
+              icon("info") +
+              (v.files.length
+                ? "没有可用的剧集信息，所列文件将保留原名。请检查目标或稍后重新扫描。"
+                : "没有可整理的文件。离线模式需要已有的正片缓存，特典目录会跳过。") +
+              "</div>"
+            : "") +
     '<div class="tablewrap" role="table" aria-label="文件匹配明细"></div><div class="foot"><select id="batch" aria-label="整理范围"><option value="one">当前番剧</option><option value="all">全部番剧</option></select><span class="subtext" id="picked"></span><div class="grow"></div>' +
     btn("download", "导出规则", "export") +
     btn("apply", plan.demo ? "模拟整理" : "整理所选", "play", "primary") +

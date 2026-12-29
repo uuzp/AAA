@@ -49,6 +49,8 @@ Folder preferences are scoped to the startup configuration in your browser. Hist
 
 ## Usage
 
+**Upgrading from v0.1.0** — Replace the old `aaa INPUT OUTPUT 1 debug` command with a configuration file. Set `base` and `anime` under `[paths]`. Use `use_cn = true` for 1 or `false` for 0 and set `debug = true` for logging under `[options]`. Preview with `aaa -n -c config.toml`. The only positional argument now accepted is the configuration filename.
+
 Copy [config.example.toml](config.example.toml) to `config.toml` if you don't already have a configuration. Set `[paths].base` to the input directory and `[paths].anime` to the output directory. Paths in the configuration are relative to its own directory. On Windows use `base = 'D:\Anime'`, `base = "D:/Anime"` or `base = "D:\\Anime"`. Empty paths, repeated path settings and invalid escapes are rejected.
 
 ```powershell

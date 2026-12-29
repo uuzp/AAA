@@ -65,6 +65,8 @@ Windows 在项目目录双击 [启动控制台.cmd](启动控制台.cmd)，或�
 
 ## 使用方法
 
+**从 v0.1.0 升级**　旧命令 `aaa 输入目录 输出目录 1 debug` 需要改用配置文件。将两个目录分别填入 `[paths]` 下的 `base` 和 `anime`，在 `[options]` 下设置 `use_cn = true` 和 `debug = true`。原来使用 `0` 时填 `use_cn = false`，无需日志时保留 `debug = false`。用 `aaa -n -c config.toml` 核对路径。新版唯一的位置参数是配置文件名。
+
 首次使用请将 [config.example.toml](config.example.toml) 复制为 `config.toml`（已有配置请保留），修改输入和输出目录。程序默认读取当前工作目录下的配置，也可以显式指定文件路径。Windows 路径可写成 `base = 'D:\Anime'`、`base = "D:/Anime"` 或 `base = "D:\\Anime"`。双引号内不要直接写单反斜杠。路径为空、重复或含非法转义时会报错。
 
 1. 直接运行当前目录下的 config.toml：
