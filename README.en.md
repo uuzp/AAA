@@ -1,6 +1,8 @@
 # AAA (Anime Auto Arrange)
 
-**AAA** is a small command-line tool written in Zig that helps you organize anime/series files into a clean, consistent directory structure with standardized filenames.
+[简体中文](README.md) · [Download the latest release](https://github.com/uuzp/AAA/releases/latest)
+
+**AAA** organizes anime videos and subtitles using Bangumi metadata. Review matches and episode numbers in a local web console, or use the command line for batch processing. The console and diagnostic messages are in Chinese.
 
 Key features:
 
@@ -14,21 +16,23 @@ Key features:
 
 ## Requirements
 
-- Zig 0.17.1 (recommended) or compatible
+- Prebuilt packages require neither Zig nor Node.js. To build from source, use Zig 0.17.1.
 - Windows / macOS / Linux
-- Network access to `https://api.bgm.tv`
+- Online matching uses `https://api.bgm.tv`. Offline matching requires a populated cache.
 - (Optional) OpenRouter API key for LLM assistance
 
 ---
 
 ## Download & Build
 
-- Download pre-built binaries from the Releases page for your platform.
+- Extract the [Windows x64 ZIP, Linux x64 tarball or Apple Silicon tarball](https://github.com/uuzp/AAA/releases/latest) into a writable folder. Check the archive against `SHA256SUMS.txt`. Keep your existing configuration and cache when upgrading.
+- From this folder run `.\aaa.exe --version` or `./aaa --version`. Start the console with `.\aaa.exe --web` or `./aaa --web`. For packaged builds omit the `zig-out/bin/` prefix in the examples below.
 - Build from source:
 
 ```powershell
 zig build
 zig build test
+zig build test -Doptimize=small
 ```
 
 Build output (Windows example): `zig-out/bin/aaa.exe`
@@ -41,11 +45,11 @@ Run `zig build run -- --web`, or launch the compiled binary with `--web`. On Win
 
 The console shows a labeled sample library if no valid directories are configured. Choose real folders in settings, scan, review the file mappings, select a Bangumi subject or correct episode numbers, then confirm selected files for the current title or across titles. The latter includes checked files hidden by filters. Only the latest preview is accepted and selected sources are checked again before writing. You can export and import overrides as JSON.
 
-Folder preferences and operation history are local to the browser; your TOML is unchanged. Online previews, search and artwork use Bangumi. Web-based LLM assistance is opt-in. Offline mode does not load remote artwork.
+Folder preferences are scoped to the startup configuration in your browser. History stays local and the TOML file is unchanged. Online previews, search and artwork use Bangumi. LLM assistance requires opting in on the current page and resets on reload. Offline mode does not load remote artwork.
 
 ## Usage
 
-Copy [config.example.toml](config.example.toml) to `config.toml` if you don't already have a configuration. Set `[paths].base` to the input directory and `[paths].anime` to the output directory. Paths in the configuration are relative to its own directory. On Windows use forward slashes or double backslashes.
+Copy [config.example.toml](config.example.toml) to `config.toml` if you don't already have a configuration. Set `[paths].base` to the input directory and `[paths].anime` to the output directory. Paths in the configuration are relative to its own directory. On Windows use `base = 'D:\Anime'`, `base = "D:/Anime"` or `base = "D:\\Anime"`. Empty paths, repeated path settings and invalid escapes are rejected.
 
 ```powershell
 # Read config.toml in the working directory
@@ -69,6 +73,8 @@ Each top-level input folder represents a series. AAA recognizes season directori
 
 ## Preview, manual corrections and missing episodes
 
+If the cache changes during a scan or review, AAA warns you and keeps the newer cache. Media already organized stays in place.
+
 ```sh
 ./zig-out/bin/aaa --dry-run
 ./zig-out/bin/aaa --export-overrides ./overrides.json
@@ -88,6 +94,10 @@ Alternatively, copy [overrides.example.json](overrides.example.json) and use exa
 Folders sharing a Bangumi subject ID use the same episode list and keep separate file mappings. Missing episodes are regular entries without a matched video in any of those folders, including subtitle-only entries and potentially unaired episodes. Specials are excluded. Items without usable episode metadata are reported separately.
 
 ## Recognition and re-matching
+
+Unnumbered subtitles follow a uniquely matching video name. Multiple languages can follow the same episode. If several encodes share a prefix, AAA checks the more specific stem before selecting a version.
+
+Manual assignments take priority inside each work item. When several folders produce the same destination, the first in work item key order wins. Check the preview for collisions. When the cached input root differs from the current library, AAA ignores old folder matches and retains episode metadata for explicit IDs.
 
 AAA recognizes release tags and season labels such as `S02`, `2nd Season`, `第二季` and `第２期`. Season, movie and OVA subdirectories are handled separately without losing loose files in the parent. Configured special folders take precedence. Opening/ending clips, trailers and mixed-in specials keep their names rather than filling regular episodes.
 

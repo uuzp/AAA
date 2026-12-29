@@ -1,6 +1,11 @@
 @echo off
 setlocal
-cd /d "%~dp0"
+cd /d "%~dp0" || goto fail
+if exist "aaa.exe" (
+    ".\aaa.exe" --web %*
+    if errorlevel 1 goto fail
+    exit /b 0
+)
 if not exist "zig-out\bin\aaa.exe" (
     zig build
     if errorlevel 1 goto fail
