@@ -7,14 +7,14 @@ Key features:
 - Parse series name, season and episode information from filenames and folder names
 - Query Bangumi (bgm.tv) to fetch metadata and episode lists
 - Match local video and subtitle files and generate standardized filenames
-- Create the organized layout in the destination directory using **hard links** (no duplicate file data)
+- Create the organized layout in the destination directory using **hard links** when supported
 - Optional: use OpenRouter (LLM) for assisted parsing when the automatic rules are uncertain
 
 ---
 
 ## Requirements
 
-- Zig 0.15.2 (recommended) or compatible
+- Zig 0.17.1 (recommended) or compatible
 - Windows / macOS / Linux
 - Network access to `https://api.bgm.tv`
 - (Optional) OpenRouter API key for LLM assistance
@@ -28,6 +28,7 @@ Key features:
 
 ```powershell
 zig build
+zig build test
 ```
 
 Build output (Windows example): `zig-out/bin/aaa.exe`
@@ -36,74 +37,25 @@ Build output (Windows example): `zig-out/bin/aaa.exe`
 
 ## Usage
 
-Two common ways to run AAA:
-
-1. Run via Zig during development:
+Copy [config.example.toml](config.example.toml) to `config.toml` if you don't already have a configuration. Set `[paths].base` to the input directory and `[paths].anime` to the output directory. Paths in the configuration are relative to its own directory. On Windows use forward slashes or double backslashes.
 
 ```powershell
-zig build run -- "D:\input\anime" "D:\output\arranged" 1 debug
+# Read config.toml in the working directory
+.\zig-out\bin\aaa.exe
+
+# Specify a configuration file (also accepts -c or a single positional path)
+.\zig-out\bin\aaa.exe --config D:/configs/aaa.toml
+zig build run -- --config ./config.toml
 ```
 
-2. Run the compiled binary directly:
+On Linux or macOS: `./zig-out/bin/aaa --config ./config.toml`.
 
-```powershell
-./zig-out/bin/aaa.exe "D:\input\anime" "D:\output\arranged" 1 debug
-```
+Each top-level input folder represents a series. AAA recognizes season directories and mixed-season filenames, then scans for videos and subtitles recursively. It keeps subdirectories such as `subs/`. Folders listed under `[specials].folders` are excluded from regular episode matching; only likely specials are considered for SP names.
 
-### Positional arguments
-
-1. `input_dir` — directory to scan (default `.`)
-2. `output_dir` — destination for organized files (default `./anime`)
-3. `use_chinese_name` — `1` to prefer Bangumi Chinese names, `0` to use original names (default `1`)
-
-### Extra flags
-
-- `debug` (or `--debug` / `-d`) — when present, writes a log file to `cache/logs/run_<timestamp>.log`
-
-### Defaults summary
-
-- input_dir: `.`
-- output_dir: `./anime`
-- use_chinese_name: `1`
-- debug: off
-
----
-
-## Examples
-
-Windows:
-
-```powershell
-# Normal run
-.\aaa.exe "D:\input\anime" "D:\output\arranged" 1
-
-# With debug logging
-.\aaa.exe "D:\input\anime" "D:\output\arranged" 1 debug
-
-# Omit 3rd parameter (defaults to Chinese name), but enable debug
-.\aaa.exe "D:\input\anime" "D:\output\arranged" debug
-```
-
-Linux/macOS:
-
-```bash
-./aaa "./input/anime" "./output/arranged" 1
-```
-
-Sample input layout:
-
-```
-input_dir/
-    AnimeA/
-        S01E01.mkv
-        S01E02.mkv
-    AnimeB.S02/
-        AnimeB - 01.mkv
-        AnimeB - 02.mkv
-    SomeShow.S01.E01.mkv
-```
-
-> Note: The tool uses **hard links** for output files, so the input and output directories should be on the same filesystem.
+- `[options].use_cn` prefers Chinese names. Enable `[options].debug` to log to `[runtime].log_dir`.
+- Input and output must not overlap. Prefer the same filesystem. Cross-device links and unsupported hard links can fall back to copying, which requires additional space.
+- Files are created under their final names. Existing destinations are skipped, not replaced. Old filenames and removed episodes are not automatically deleted. Hard links share their contents with the source.
+- AAA keeps original names when no mapping is available. Fully matched, unchanged regular episode paths with the same language preference reuse episode metadata for one hour. New paths trigger a refresh. If the lookup fails, older metadata can still be used. It saves `cache.json` atomically under `[runtime].cache_dir` and can import legacy `cache.yaml` if JSON is absent. Invalid or newer JSON is not overwritten.
 
 ---
 

@@ -38,6 +38,9 @@ pub const CachedSeasonInfo = struct {
     bangumi_season_id: i32,
     bangumi_season_name: []const u8,
     total_bangumi_episodes: i32,
+    // 可选，旧缓存或离线回退的结果下次仍会尝试刷新。
+    fetched_at: ?i64 = null,
+    use_cn: ?bool = null,
     episodes: std.StringHashMap(CachedEpisodeInfo),
 
     /// 释放本季条目中的 owned 字符串与 episode 映射。
@@ -58,6 +61,7 @@ pub const WorkItemCacheEntry = struct {
     source_rel: []const u8,
     target_rel: []const u8,
     search_term: []const u8,
+    use_cn: ?bool = null,
     bangumi_season_id: i32,
     bangumi_season_name: []const u8,
 

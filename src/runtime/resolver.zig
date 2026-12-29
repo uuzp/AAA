@@ -93,33 +93,40 @@ fn upsertWorkItemCacheEntry(
     wi: WorkItem,
     bangumi_id: i32,
     bangumi_name: []const u8,
+    use_cn: bool,
 ) !void {
+    const source = try alloc.dupe(u8, wi.input_rel);
+    errdefer alloc.free(source);
+    const target = try alloc.dupe(u8, wi.output_rel);
+    errdefer alloc.free(target);
+    const term = try alloc.dupe(u8, wi.search_term);
+    errdefer alloc.free(term);
+    const name = try alloc.dupe(u8, bangumi_name);
+    errdefer alloc.free(name);
+    const entry: cache.WorkItemCacheEntry = .{
+        .source_rel = source,
+        .target_rel = target,
+        .search_term = term,
+        .bangumi_season_id = bangumi_id,
+        .bangumi_season_name = name,
+        .use_cn = use_cn,
+    };
     if (cache_data.work_items.getPtr(wi.key)) |old| {
         old.deinit(alloc);
-        old.* = .{
-            .source_rel = try alloc.dupe(u8, wi.input_rel),
-            .target_rel = try alloc.dupe(u8, wi.output_rel),
-            .search_term = try alloc.dupe(u8, wi.search_term),
-            .bangumi_season_id = bangumi_id,
-            .bangumi_season_name = try alloc.dupe(u8, bangumi_name),
-        };
-        return;
+        old.* = entry;
+    } else {
+        const key = try alloc.dupe(u8, wi.key);
+        errdefer alloc.free(key);
+        try cache_data.work_items.put(key, entry);
     }
-
-    const key = try alloc.dupe(u8, wi.key);
-    try cache_data.work_items.put(key, .{
-        .source_rel = try alloc.dupe(u8, wi.input_rel),
-        .target_rel = try alloc.dupe(u8, wi.output_rel),
-        .search_term = try alloc.dupe(u8, wi.search_term),
-        .bangumi_season_id = bangumi_id,
-        .bangumi_season_name = try alloc.dupe(u8, bangumi_name),
-    });
 }
 
 fn seasonFromCacheEntry(alloc: std.mem.Allocator, entry: cache.WorkItemCacheEntry) !api.Season {
+    const name = try alloc.dupe(u8, entry.bangumi_season_name);
+    errdefer alloc.free(name);
     return .{
         .id = entry.bangumi_season_id,
-        .name = try alloc.dupe(u8, entry.bangumi_season_name),
+        .name = name,
         .platform = try alloc.dupe(u8, "Unknown"),
         .eps = 0,
         .score = 0.0,
@@ -132,6 +139,7 @@ fn llmLookupLabel(wi: WorkItem) []const u8 {
 }
 
 fn getOrExtractLlmName(
+    io: std.Io,
     alloc: std.mem.Allocator,
     wi: WorkItem,
     llm_name_map: *LlmNameMap,
@@ -139,20 +147,16 @@ fn getOrExtractLlmName(
     if (llm_name_map.get(wi.key)) |cached| return cached;
 
     const label = llmLookupLabel(wi);
-    const llm_name = try api.llm.extractAnimeNameWithLLM(alloc, label);
-    if (llm_name == null) return null;
-
+    const name = (try api.llm.extractAnimeNameWithLLM(io, alloc, label)) orelse return null;
+    errdefer alloc.free(name);
     const key = try alloc.dupe(u8, wi.key);
     errdefer alloc.free(key);
-    llm_name_map.put(key, llm_name.?) catch {
-        alloc.free(key);
-        alloc.free(llm_name.?);
-        return error.OutOfMemory;
-    };
-    return llm_name.?;
+    try llm_name_map.put(key, name);
+    return name;
 }
 
 pub fn resolveSeasonForWorkItem(
+    io: std.Io,
     alloc: std.mem.Allocator,
     cfg: config.AppConfig,
     wi: WorkItem,
@@ -160,11 +164,15 @@ pub fn resolveSeasonForWorkItem(
     llm_name_map: *LlmNameMap,
 ) !ResolveResult {
     if (cache_data.work_items.get(wi.key)) |entry| {
-        log.print("  [CACHE] 从缓存获取: ID={}, 名称={s}\n", .{ entry.bangumi_season_id, entry.bangumi_season_name });
-        return .{
-            .season = try seasonFromCacheEntry(alloc, entry),
-            .source = .cache,
-        };
+        if ((entry.use_cn == null or entry.use_cn == cfg.use_cn) and
+            (entry.search_term.len == 0 or std.mem.eql(u8, wi.search_term, entry.search_term)))
+        {
+            log.print("  [CACHE] 从缓存获取: ID={}, 名称={s}\n", .{ entry.bangumi_season_id, entry.bangumi_season_name });
+            return .{
+                .season = try seasonFromCacheEntry(alloc, entry),
+                .source = .cache,
+            };
+        }
     }
 
     log.print("  [INFO] 查询关键词: {s}\n", .{wi.search_term});
@@ -174,7 +182,7 @@ pub fn resolveSeasonForWorkItem(
     }
 
     log.print("  [INFO] 正在调用 Bangumi API 查询: {s}\n", .{wi.search_term});
-    const season_from_api = api.getSeason(alloc, wi.search_term, cfg.use_cn) catch |err| blk: {
+    const season_from_api = api.getSeason(io, alloc, wi.search_term, cfg.use_cn) catch |err| blk: {
         log.print("  [WARN] Bangumi API 调用失败: {s}\n", .{@errorName(err)});
         break :blk null;
     };
@@ -182,21 +190,24 @@ pub fn resolveSeasonForWorkItem(
     if (season_from_api) |s| {
         log.print("  [SUCCESS] API 返回: ID={}, 名称={s}\n", .{ s.id, s.name });
 
-        if (filter.needVerifySeason(wi.key, s.name)) {
+        errdefer api.deinitSeason(alloc, s);
+        const verify = cfg.llm_api_key.len != 0 and filter.needVerifySeason(wi.key, s.name);
+        if (verify) {
             log.print("  [VERIFY] API结果可能不匹配，使用LLM验证...\n", .{});
-            if (try getOrExtractLlmName(alloc, wi, llm_name_map)) |llm_name| {
+            if (try getOrExtractLlmName(io, alloc, wi, llm_name_map)) |llm_name| {
                 log.print("  [LLM] LLM提取: {s}，与API对比: {s}\n", .{ llm_name, s.name });
 
                 if (!filter.namesRoughlyMatch(s.name, llm_name)) {
                     log.print("  [LLM] LLM与API不一致，使用LLM重新查询...\n", .{});
-                    const season_from_llm = api.getSeason(alloc, llm_name, cfg.use_cn) catch |err| blk_llm: {
+                    const season_from_llm = api.getSeason(io, alloc, llm_name, cfg.use_cn) catch |err| blk_llm: {
                         log.print("  [WARN] Bangumi API (LLM关键字) 调用失败: {s}\n", .{@errorName(err)});
                         break :blk_llm null;
                     };
                     if (season_from_llm) |ls| {
                         log.print("  [LLM] 采用LLM结果: ID={}, 名称={s}\n", .{ ls.id, ls.name });
+                        errdefer api.deinitSeason(alloc, ls);
+                        try upsertWorkItemCacheEntry(alloc, cache_data, wi, ls.id, ls.name, cfg.use_cn);
                         api.deinitSeason(alloc, s);
-                        try upsertWorkItemCacheEntry(alloc, cache_data, wi, ls.id, ls.name);
                         return .{
                             .season = ls,
                             .source = .api_llm_override,
@@ -210,24 +221,27 @@ pub fn resolveSeasonForWorkItem(
             }
         }
 
-        try upsertWorkItemCacheEntry(alloc, cache_data, wi, s.id, s.name);
+        try upsertWorkItemCacheEntry(alloc, cache_data, wi, s.id, s.name, cfg.use_cn);
         return .{
             .season = s,
             .source = .api,
+            .used_llm = verify,
             .cache_updated = true,
         };
     }
 
+    if (cfg.llm_api_key.len == 0) return .{ .failure = .unresolved };
     log.print("  [WARN] 规则/API 提取失败，尝试使用 LLM 提取番剧名称...\n", .{});
-    if (try getOrExtractLlmName(alloc, wi, llm_name_map)) |llm_name| {
+    if (try getOrExtractLlmName(io, alloc, wi, llm_name_map)) |llm_name| {
         log.print("  [LLM] LLM 提取成功，重新调用 Bangumi API 查询: {s}\n", .{llm_name});
-        const season_from_llm = api.getSeason(alloc, llm_name, cfg.use_cn) catch |err| blk2: {
+        const season_from_llm = api.getSeason(io, alloc, llm_name, cfg.use_cn) catch |err| blk2: {
             log.print("  [WARN] Bangumi API (LLM关键字) 调用失败: {s}\n", .{@errorName(err)});
             break :blk2 null;
         };
         if (season_from_llm) |ls| {
+            errdefer api.deinitSeason(alloc, ls);
             log.print("  [SUCCESS] LLM 辅助成功！API 返回: ID={}, 名称={s}\n", .{ ls.id, ls.name });
-            try upsertWorkItemCacheEntry(alloc, cache_data, wi, ls.id, ls.name);
+            try upsertWorkItemCacheEntry(alloc, cache_data, wi, ls.id, ls.name, cfg.use_cn);
             return .{
                 .season = ls,
                 .source = .llm_fallback,
@@ -279,14 +293,6 @@ fn makeWorkItem(alloc: std.mem.Allocator, search_term: []const u8) !WorkItem {
     };
 }
 
-fn deinitWorkItem(alloc: std.mem.Allocator, wi: *WorkItem) void {
-    alloc.free(wi.key);
-    alloc.free(wi.input_rel);
-    alloc.free(wi.output_rel);
-    alloc.free(wi.search_term);
-    if (wi.series_hint) |hint| alloc.free(hint);
-}
-
 test "RunSummary records resolver sources and failure buckets" {
     var summary = RunSummary{};
 
@@ -319,10 +325,10 @@ test "resolveSeasonForWorkItem skips empty search term before any external looku
     var llm_name_map = LlmNameMap.init(alloc);
     defer deinitLlmNameMap(alloc, &llm_name_map);
 
-    var wi = try makeWorkItem(alloc, "");
-    defer deinitWorkItem(alloc, &wi);
+    const wi = try makeWorkItem(alloc, "");
+    defer wi.deinit(alloc);
 
-    var result = try resolveSeasonForWorkItem(alloc, testConfig(), wi, &cache_data, &llm_name_map);
+    var result = try resolveSeasonForWorkItem(std.testing.io, alloc, testConfig(), wi, &cache_data, &llm_name_map);
     defer result.deinit(alloc);
 
     try std.testing.expect(result.season == null);
@@ -339,8 +345,8 @@ test "resolveSeasonForWorkItem returns cached season without touching network" {
     var llm_name_map = LlmNameMap.init(alloc);
     defer deinitLlmNameMap(alloc, &llm_name_map);
 
-    var wi = try makeWorkItem(alloc, "Demo Search");
-    defer deinitWorkItem(alloc, &wi);
+    const wi = try makeWorkItem(alloc, "Demo Search");
+    defer wi.deinit(alloc);
 
     const key = try alloc.dupe(u8, wi.key);
     try cache_data.work_items.put(key, .{
@@ -351,7 +357,7 @@ test "resolveSeasonForWorkItem returns cached season without touching network" {
         .bangumi_season_name = try alloc.dupe(u8, "缓存命中番剧"),
     });
 
-    var result = try resolveSeasonForWorkItem(alloc, testConfig(), wi, &cache_data, &llm_name_map);
+    var result = try resolveSeasonForWorkItem(std.testing.io, alloc, testConfig(), wi, &cache_data, &llm_name_map);
     defer result.deinit(alloc);
 
     try std.testing.expect(result.season != null);

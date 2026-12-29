@@ -2,16 +2,18 @@ const std = @import("std");
 
 pub fn build(b: *std.Build) void {
     const target = b.standardTargetOptions(.{});
-    // 默认使用 ReleaseSmall 优化级别（通过设置 b.release_mode = .small）
-    b.release_mode = .small;
-    const optimize = b.standardOptimizeOption(.{ .preferred_optimize_mode = .ReleaseSmall });
+    const optimize: std.lang.Optimize = b.option(std.lang.Optimize, "optimize", "debug, safe, fast, or small") orelse switch (b.graph.release_mode) {
+        .fast => .fast,
+        .safe => .safe,
+        else => .small,
+    };
 
     const exe_module = b.createModule(.{
         .root_source_file = b.path("src/main.zig"),
         .target = target,
         .optimize = optimize,
         // 启用 strip 将剥离符号，通常能够显著减小二进制体积
-        .strip = true,
+        .strip = optimize == .small,
     });
 
     const exe = b.addExecutable(.{
@@ -24,7 +26,7 @@ pub fn build(b: *std.Build) void {
 
     // 支持 `zig build run`
     const run_cmd = b.addRunArtifact(exe);
-    if (b.args) |args| run_cmd.addArgs(args);
+    run_cmd.addPassthruArgs();
 
     const run_step = b.step("run", "Run the app");
     run_step.dependOn(&run_cmd.step);
@@ -32,7 +34,7 @@ pub fn build(b: *std.Build) void {
     const test_module = b.createModule(.{
         .root_source_file = b.path("src/main.zig"),
         .target = target,
-        .optimize = optimize,
+        .optimize = .debug,
     });
 
     const test_exe = b.addTest(.{

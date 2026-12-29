@@ -3,7 +3,7 @@ const testing = std.testing;
 
 const api = @import("../services/api.zig");
 const cache = @import("../io/cache.zig");
-const rename_ops = @import("../io/rename.zig");
+const link = @import("../io/link.zig");
 const scan = @import("../io/scan.zig");
 const util = @import("../io/util.zig");
 
@@ -15,10 +15,10 @@ fn appendEpisode(list: *api.EpisodeList, alloc: std.mem.Allocator, sort: f64, na
 }
 
 fn makeLocalFileInfo(alloc: std.mem.Allocator, rel_path: []const u8) !scan.LocalFileInfo {
-    const basename = std.fs.path.basename(rel_path);
-    const stem = std.fs.path.stem(basename);
-    const ext = std.fs.path.extension(basename);
-    const full_path = try std.fs.path.join(alloc, &[_][]const u8{ "fixtures", rel_path });
+    const basename = std.Io.Dir.path.basename(rel_path);
+    const stem = std.Io.Dir.path.stem(basename);
+    const ext = std.Io.Dir.path.extension(basename);
+    const full_path = try std.Io.Dir.path.join(alloc, &[_][]const u8{ "fixtures", rel_path });
 
     return .{
         .rel_path = try alloc.dupe(u8, rel_path),
@@ -75,42 +75,6 @@ fn buildSeasonCache(alloc: std.mem.Allocator) !cache.CacheData {
     return cache_data;
 }
 
-fn makeTestDir(alloc: std.mem.Allocator, name: []const u8) ![]u8 {
-    const base = try std.fmt.allocPrint(alloc, "zig-out/test-artifacts/{s}", .{name});
-    errdefer alloc.free(base);
-
-    std.fs.cwd().deleteTree(base) catch {};
-    try std.fs.cwd().makePath(base);
-    return base;
-}
-
-fn writeFileWithParents(path: []const u8) !void {
-    if (std.fs.path.dirname(path)) |parent| {
-        try std.fs.cwd().makePath(parent);
-    }
-    var file = try std.fs.cwd().createFile(path, .{ .truncate = true });
-    defer file.close();
-    try file.writeAll("test");
-}
-
-fn writeRelativeFile(alloc: std.mem.Allocator, base_dir: []const u8, rel_path: []const u8) !void {
-    const path = try std.fs.path.join(alloc, &[_][]const u8{ base_dir, rel_path });
-    defer alloc.free(path);
-    try writeFileWithParents(path);
-}
-
-fn expectRelativeExists(alloc: std.mem.Allocator, base_dir: []const u8, rel_path: []const u8) !void {
-    const path = try std.fs.path.join(alloc, &[_][]const u8{ base_dir, rel_path });
-    defer alloc.free(path);
-    _ = try std.fs.cwd().statFile(path);
-}
-
-fn expectRelativeMissing(alloc: std.mem.Allocator, base_dir: []const u8, rel_path: []const u8) !void {
-    const path = try std.fs.path.join(alloc, &[_][]const u8{ base_dir, rel_path });
-    defer alloc.free(path);
-    try testing.expectError(error.FileNotFound, std.fs.cwd().statFile(path));
-}
-
 test "cache mapping keeps deterministic video and subtitle destinations" {
     const alloc = testing.allocator;
 
@@ -125,7 +89,7 @@ test "cache mapping keeps deterministic video and subtitle destinations" {
     try testing.expectEqualStrings("开端", ep1.bangumi_name);
     try testing.expectEqualStrings("Show.S01E01.mkv", ep1.video_src.?);
     try testing.expectEqualStrings("E1 - 开端.mkv", ep1.video_dst.?);
-    const ep1_sub_dst = try std.fs.path.join(alloc, &[_][]const u8{ "subs", "E1 - 开端.sc.ass" });
+    const ep1_sub_dst = try std.Io.Dir.path.join(alloc, &[_][]const u8{ "subs", "E1 - 开端.sc.ass" });
     defer alloc.free(ep1_sub_dst);
     try testing.expectEqualStrings(ep1_sub_dst, ep1.subtitles.get("subs/Show.S01E01.sc.ass").?);
 
@@ -136,29 +100,46 @@ test "cache mapping keeps deterministic video and subtitle destinations" {
     try testing.expectEqualStrings("E2 - 结尾.zh-Hans.ass", ep2.subtitles.get("Show.S01E02.zh-Hans.ass").?);
 }
 
-test "rename applies cached mapping to real files" {
+test "direct output creates real hard links, preserves conflicts and is repeatable" {
     const alloc = testing.allocator;
-
-    var cache_data = try buildSeasonCache(alloc);
-    defer cache_data.deinit(alloc);
-
-    const target_dir = try makeTestDir(alloc, "cache-rename");
-    defer {
-        std.fs.cwd().deleteTree(target_dir) catch {};
-        alloc.free(target_dir);
+    const io = testing.io;
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const base = try tmp.dir.realPathFileAlloc(io, ".", alloc);
+    defer alloc.free(base);
+    try tmp.dir.createDirPath(io, "source/subs");
+    try tmp.dir.createDirPath(io, "out/测试动画");
+    try tmp.dir.writeFile(io, .{ .sub_path = "out/测试动画/E2 - 结尾.mkv", .data = "keep" });
+    for ([_][]const u8{ "source/Show.S01E01.mkv", "source/Show.S01E02.mkv", "source/Show.S01E02.zh-Hans.ass", "source/subs/Show.S01E01.sc.ass" }) |path| {
+        try tmp.dir.writeFile(io, .{ .sub_path = path, .data = "source" });
     }
-
-    try writeRelativeFile(alloc, target_dir, "Show.S01E01.mkv");
-    try writeRelativeFile(alloc, target_dir, "Show.S01E02.mkv");
-    try writeRelativeFile(alloc, target_dir, "Show.S01E02.zh-Hans.ass");
-    try writeRelativeFile(alloc, target_dir, "subs/Show.S01E01.sc.ass");
-
-    const season_info = cache_data.seasons.get("1001") orelse return error.TestUnexpectedResult;
-    try rename_ops.renameFilesBasedOnCache(alloc, target_dir, season_info);
-
-    try expectRelativeMissing(alloc, target_dir, "Show.S01E01.mkv");
-    try expectRelativeExists(alloc, target_dir, "E1 - 开端.mkv");
-    try expectRelativeExists(alloc, target_dir, "E2 - 结尾.mkv");
-    try expectRelativeExists(alloc, target_dir, "E2 - 结尾.zh-Hans.ass");
-    try expectRelativeExists(alloc, target_dir, "subs/E1 - 开端.sc.ass");
+    var files = try scan.scanLocalFiles(io, alloc, base, "source", null, false, null);
+    defer {
+        for (files.items) |f| f.deinit(alloc);
+        files.deinit(alloc);
+    }
+    // 真实扫描会使用平台分隔符；按本机路径重新构建映射。
+    var eps = api.EpisodeList.empty;
+    defer api.deinitEpisodeList(alloc, &eps);
+    try appendEpisode(&eps, alloc, 1, "开端");
+    try appendEpisode(&eps, alloc, 2, "结尾");
+    var info = try cache.buildTempSeasonInfoForRename(alloc, 1001, "测试动画", eps, files.items, &util.default_video_exts, &util.default_subtitle_exts, "E");
+    defer info.deinit(alloc);
+    var summary: link.Summary = .{};
+    try link.writeFiles(io, alloc, base, "out/测试动画", files.items, info, &summary);
+    try testing.expectEqual(3, summary.linked);
+    try testing.expectEqual(1, summary.existing);
+    try link.writeFiles(io, alloc, base, "out/测试动画", files.items, info, &summary);
+    try testing.expectEqual(5, summary.existing);
+    try testing.expectEqual(0, summary.copied);
+    const original = try tmp.dir.statFile(io, "source/Show.S01E01.mkv", .{});
+    const target = try tmp.dir.statFile(io, "out/测试动画/E1 - 开端.mkv", .{});
+    try testing.expectEqual(original.inode, target.inode);
+    try testing.expectEqual(2, original.nlink);
+    try tmp.dir.access(io, "out/测试动画/subs/E1 - 开端.sc.ass", .{});
+    try tmp.dir.access(io, "out/测试动画/E2 - 结尾.zh-Hans.ass", .{});
+    const kept = try tmp.dir.readFileAlloc(io, "out/测试动画/E2 - 结尾.mkv", alloc, .limited(32));
+    defer alloc.free(kept);
+    try testing.expectEqualStrings("keep", kept);
+    try testing.expectError(error.InvalidOutputPath, link.writeFiles(io, alloc, base, "../escape", files.items, info, &summary));
 }

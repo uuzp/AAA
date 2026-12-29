@@ -10,24 +10,23 @@ pub const CachedSeasonInfo = model.CachedSeasonInfo;
 pub const LocalFileInfo = scan.LocalFileInfo;
 
 pub const EpisodeMatch = struct {
-    video: ?LocalFileInfo,
-    subs: []LocalFileInfo,
+    video: ?LocalFileInfo = null,
+    subs: std.ArrayList(LocalFileInfo) = .empty,
 };
 
 pub const MatchResult = struct {
     matched: std.AutoHashMap(u64, EpisodeMatch),
-    used: std.AutoHashMap(usize, void),
+    status: []Status,
+    has_exact_match: bool = false,
 
-    /// 释放匹配结果中的临时分配（key、subs slice、hashmap）。
+    const Status = enum { unnumbered, unknown_number, matched };
+
+    /// 释放临时匹配表；文件信息本身由扫描结果持有。
     pub fn deinit(self: *MatchResult, alloc: std.mem.Allocator) void {
         var iter = self.matched.iterator();
-        while (iter.next()) |entry| {
-            if (entry.value_ptr.subs.len > 0) {
-                alloc.free(entry.value_ptr.subs);
-            }
-        }
+        while (iter.next()) |entry| entry.value_ptr.subs.deinit(alloc);
         self.matched.deinit();
-        self.used.deinit();
+        alloc.free(self.status);
     }
 };
 
@@ -35,69 +34,39 @@ pub const MatchResult = struct {
 ///
 /// 说明：直接用 float 作为 hash key 容易遇到 NaN/-0 等边界；这里用 bitcast 的 u64 做精确键。
 fn sortKey(sort: f64) u64 {
-    return @bitCast(sort);
+    return if (sort == 0) 0 else @bitCast(sort);
 }
 
-/// 将字符串按“数字段/非数字段”切分，用于自然排序（e.g. 2 < 10）。
-pub fn splitAlphaNumeric(alloc: std.mem.Allocator, s: []const u8) ![][]const u8 {
-    if (s.len == 0) return &[_][]const u8{};
-    var parts = std.ArrayList([]const u8).empty;
-    errdefer parts.deinit(alloc);
-
-    var start: usize = 0;
-    var is_digit = std.ascii.isDigit(s[0]);
-    var i: usize = 0;
-    while (i < s.len) : (i += 1) {
-        const d = std.ascii.isDigit(s[i]);
-        if (d != is_digit) {
-            try parts.append(alloc, s[start..i]);
-            start = i;
-            is_digit = d;
-        }
-    }
-    if (start < s.len) try parts.append(alloc, s[start..]);
-    return parts.toOwnedSlice(alloc);
-}
-
-/// 对本地文件做自然排序比较：先按 name_only 的数字段，再按扩展名。
+/// 逐段比较，数字先去前导零再按位数/字典序比较，避免整数溢出和每次比较分配内存。
 pub fn naturalCompare(a: LocalFileInfo, b: LocalFileInfo) i32 {
-    var arena = std.heap.ArenaAllocator.init(std.heap.page_allocator);
-    defer arena.deinit();
-    const alloc = arena.allocator();
-
-    const lowerA = util.asciiLowerCopy(alloc, a.name_only) catch return 0;
-    const lowerB = util.asciiLowerCopy(alloc, b.name_only) catch return 0;
-
-    const partsA = splitAlphaNumeric(alloc, lowerA) catch return 0;
-    const partsB = splitAlphaNumeric(alloc, lowerB) catch return 0;
-
-    const min_len = @min(partsA.len, partsB.len);
-    var i: usize = 0;
-    while (i < min_len) : (i += 1) {
-        const pa = partsA[i];
-        const pb = partsB[i];
-        const pa_num = std.fmt.parseInt(i32, pa, 10) catch null;
-        const pb_num = std.fmt.parseInt(i32, pb, 10) catch null;
-        if (pa_num != null and pb_num != null) {
-            if (pa_num.? < pb_num.?) return -1;
-            if (pa_num.? > pb_num.?) return 1;
+    var left = a.name_only;
+    var right = b.name_only;
+    while (left.len != 0 and right.len != 0) {
+        if (std.ascii.isDigit(left[0]) and std.ascii.isDigit(right[0])) {
+            const li = std.mem.findNone(u8, left, "0123456789") orelse left.len;
+            const ri = std.mem.findNone(u8, right, "0123456789") orelse right.len;
+            const x = std.mem.trimStart(u8, left[0..li], "0");
+            const y = std.mem.trimStart(u8, right[0..ri], "0");
+            if (x.len != y.len) return if (x.len < y.len) -1 else 1;
+            const cmp = std.mem.order(u8, x, y);
+            if (cmp != .eq) return if (cmp == .lt) -1 else 1;
+            left = left[li..];
+            right = right[ri..];
         } else {
-            const cmp = std.mem.order(u8, pa, pb);
-            if (cmp == .lt) return -1;
-            if (cmp == .gt) return 1;
+            const x = std.ascii.toLower(left[0]);
+            const y = std.ascii.toLower(right[0]);
+            if (x != y) return if (x < y) -1 else 1;
+            left = left[1..];
+            right = right[1..];
         }
     }
-
-    if (partsA.len < partsB.len) return -1;
-    if (partsA.len > partsB.len) return 1;
-
-    const lowerExtA = util.asciiLowerCopy(alloc, a.ext) catch return 0;
-    const lowerExtB = util.asciiLowerCopy(alloc, b.ext) catch return 0;
-    const ext_cmp = std.mem.order(u8, lowerExtA, lowerExtB);
-    return switch (ext_cmp) {
+    if (left.len != right.len) return if (left.len == 0) -1 else 1;
+    const ext = std.ascii.orderIgnoreCase(a.ext, b.ext);
+    if (ext != .eq) return if (ext == .lt) -1 else 1;
+    return switch (std.mem.order(u8, a.rel_path, b.rel_path)) {
         .lt => -1,
         .gt => 1,
-        else => 0,
+        .eq => 0,
     };
 }
 
@@ -106,78 +75,49 @@ fn naturalLessThan(_: void, a: LocalFileInfo, b: LocalFileInfo) bool {
     return naturalCompare(a, b) < 0;
 }
 
-/// ASCII 忽略大小写的全量替换（返回 owned slice）。
-fn replaceCaseInsensitiveAll(alloc: std.mem.Allocator, input: []const u8, token: []const u8, replacement: []const u8) ![]u8 {
-    var lower_in = try util.asciiLowerCopy(alloc, input);
-    defer alloc.free(lower_in);
-    const lower_tok = try util.asciiLowerCopy(alloc, token);
-    defer alloc.free(lower_tok);
-
-    var out = std.ArrayList(u8).empty;
-    defer out.deinit(alloc);
-
-    var i: usize = 0;
-    while (i < input.len) {
-        if (i + token.len <= input.len and std.mem.eql(u8, lower_in[i .. i + token.len], lower_tok)) {
-            try out.appendSlice(alloc, replacement);
-            i += token.len;
-        } else {
-            try out.append(alloc, input[i]);
-            i += 1;
-        }
-    }
-    return out.toOwnedSlice(alloc);
-}
-
 /// 清理文件名中的常见编码/清晰度/来源 token，并统一分隔符为 '.'。
 pub fn getCleanedBaseName(alloc: std.mem.Allocator, name: []const u8) ![]u8 {
-    var buf = try alloc.dupe(u8, name);
+    const storage = try alloc.dupe(u8, name);
+    defer alloc.free(storage);
+    var buf = storage;
     const tokens = [_][]const u8{ "1080p", "720p", "2160p", "4k", "x265", "h265", "x264", "h264", "avc", "hevc", "flac", "aac", "ac3", "dts", "opus", "bdrip", "bluray", "web-dl", "webrip", "hdtv" };
-    for (tokens) |tok| {
-        const tmp = try replaceCaseInsensitiveAll(alloc, buf, tok, "");
-        alloc.free(buf);
-        buf = tmp;
+    // 所有替换均为删除，在同一缓冲区内向前收缩即可。
+    for (tokens) |token| {
+        var read: usize = 0;
+        var written: usize = 0;
+        while (std.ascii.findIgnoreCasePos(buf, read, token)) |pos| {
+            std.mem.copyForwards(u8, buf[written..], buf[read..pos]);
+            written += pos - read;
+            read = pos + token.len;
+        }
+        if (read == 0) continue;
+        std.mem.copyForwards(u8, buf[written..], buf[read..]);
+        buf = buf[0 .. written + buf.len - read];
     }
-
-    const buf_to_free = buf;
-    defer alloc.free(buf_to_free);
 
     while (true) {
         if (buf.len == 0) break;
-        const last_dash = std.mem.lastIndexOfScalar(u8, buf, '-') orelse break;
+        const last_dash = std.mem.findScalarLast(u8, buf, '-') orelse break;
         if (last_dash + 1 < buf.len and std.ascii.isAlphanumeric(buf[last_dash + 1])) {
             buf = buf[0..last_dash];
         } else break;
     }
     while (true) {
         if (buf.len == 0) break;
-        const last_us = std.mem.lastIndexOfScalar(u8, buf, '_') orelse break;
+        const last_us = std.mem.findScalarLast(u8, buf, '_') orelse break;
         if (last_us + 1 < buf.len and std.ascii.isAlphanumeric(buf[last_us + 1])) {
             buf = buf[0..last_us];
         } else break;
     }
 
-    var out = std.ArrayList(u8).empty;
-    defer out.deinit(alloc);
-    var last_is_sep = false;
+    var len: usize = 0;
     for (buf) |c| {
         const is_sep = c == ' ' or c == '.' or c == '_' or c == '-';
-        if (is_sep) {
-            if (!last_is_sep) try out.append(alloc, '.');
-            last_is_sep = true;
-        } else {
-            try out.append(alloc, c);
-            last_is_sep = false;
-        }
+        if (is_sep and (len == 0 or buf[len - 1] == '.')) continue;
+        buf[len] = if (is_sep) '.' else c;
+        len += 1;
     }
-
-    while (out.items.len > 0 and out.items[0] == '.') {
-        const items = try out.toOwnedSlice(alloc);
-        defer alloc.free(items);
-        try out.appendSlice(alloc, items[1..]);
-    }
-    while (out.items.len > 0 and out.items[out.items.len - 1] == '.') _ = out.pop();
-    return out.toOwnedSlice(alloc);
+    return alloc.dupe(u8, std.mem.trimEnd(u8, buf[0..len], "."));
 }
 
 /// 从文件名中尽量移除“集号/季集标记”，用于做字幕/视频的粗匹配。
@@ -228,124 +168,84 @@ pub fn getBaseNameWithoutEpisode(alloc: std.mem.Allocator, name: []const u8) ![]
 
 /// 计算字幕文件相对视频 base 的“后缀部分”（保留语言/版本等信息）。
 pub fn getSubtitleSuffix(sub_filename: []const u8, video_base: []const u8) []const u8 {
-    if (std.mem.startsWith(u8, sub_filename, video_base)) {
+    if (video_base.len > 0 and std.ascii.startsWithIgnoreCase(sub_filename, video_base)) {
         const boundary_ok = sub_filename.len == video_base.len or sub_filename[video_base.len] == '.';
         if (boundary_ok) return sub_filename[video_base.len..];
     }
 
-    const last_dot = std.mem.lastIndexOfScalar(u8, sub_filename, '.') orelse return "";
+    const last_dot = std.mem.findScalarLast(u8, sub_filename, '.') orelse return "";
     if (last_dot == 0) return sub_filename[last_dot..];
 
-    var i: isize = @as(isize, @intCast(last_dot)) - 1;
-    while (i >= 0) : (i -= 1) {
-        if (sub_filename[@intCast(i)] == '.') return sub_filename[@intCast(i)..];
+    if (std.mem.findScalarLast(u8, sub_filename[0..last_dot], '.')) |previous| {
+        const tag = sub_filename[previous + 1 .. last_dot];
+        // 没有同名视频时，不要把原始集号误当作语言后缀。
+        if (extractEpisodeNumber(tag) == null) return sub_filename[previous..];
     }
     return sub_filename[last_dot..];
 }
 
-/// 从文件名里抽取“可能的集号”（支持 SxxEyy/第xx话/Ep12/纯数字等）。
-pub fn extractEpisodeNumber(name: []const u8) ?f64 {
-    if (name.len == 0) return null;
-
-    const is_noise_number = struct {
-        /// 过滤常见“噪声数字”（分辨率/编码号等），避免误识别为集号。
-        fn run(n: i32) bool {
-            return n == 1920 or n == 1080 or n == 720 or n == 2160 or n == 480 or n == 1440 or n == 1280 or n == 265 or n == 264 or n == 420;
-        }
-    };
-
-    const parseDigits = struct {
-        /// 从 start 起解析连续数字，返回值与结束位置；失败返回 null。
-        fn run(s: []const u8, start: usize) ?struct { val: i32, end: usize } {
-            if (start >= s.len or !std.ascii.isDigit(s[start])) return null;
-            var i: usize = start;
-            while (i < s.len and std.ascii.isDigit(s[i])) : (i += 1) {}
-            const v = std.fmt.parseInt(i32, s[start..i], 10) catch return null;
-            return .{ .val = v, .end = i };
-        }
-    };
-
-    var i: usize = 0;
-    while (i + 3 < name.len) : (i += 1) {
-        const c = name[i];
-        if (c != 'S' and c != 's') continue;
-        const sdigits = parseDigits.run(name, i + 1) orelse continue;
-        const j = sdigits.end;
-        if (j >= name.len) continue;
-        if (name[j] != 'E' and name[j] != 'e') continue;
-        const edigits = parseDigits.run(name, j + 1) orelse continue;
-        if (edigits.val > 0 and edigits.val <= 500 and !is_noise_number.run(edigits.val)) return @floatFromInt(edigits.val);
+/// 例如 E12.5 是小数集号，E12.1080p 的点则只是分隔符。
+fn episodeDigits(name: []const u8, start: usize) ?struct { value: f64, end: usize } {
+    if (start >= name.len or !std.ascii.isDigit(name[start])) return null;
+    var end = start + 1;
+    while (end < name.len and std.ascii.isDigit(name[end])) end += 1;
+    if (end + 1 < name.len and name[end] == '.' and std.ascii.isDigit(name[end + 1])) {
+        var frac_end = end + 2;
+        while (frac_end < name.len and std.ascii.isDigit(name[frac_end])) frac_end += 1;
+        if (frac_end - end <= 4 and (frac_end == name.len or !std.ascii.isAlphabetic(name[frac_end]))) end = frac_end;
     }
+    const number = std.fmt.parseFloat(f64, name[start..end]) catch return null;
+    if (!std.math.isFinite(number) or number > std.math.maxInt(i32)) return null;
+    return .{ .value = number, .end = end };
+}
 
-    if (std.mem.indexOf(u8, name, "第")) |p| {
-        const d = parseDigits.run(name, p + "第".len);
-        if (d) |dd| {
-            if (dd.end < name.len and (std.mem.startsWith(u8, name[dd.end..], "话") or std.mem.startsWith(u8, name[dd.end..], "話") or std.mem.startsWith(u8, name[dd.end..], "集") or std.mem.startsWith(u8, name[dd.end..], "回"))) {
-                if (dd.val > 0 and dd.val <= 500 and !is_noise_number.run(dd.val)) return @floatFromInt(dd.val);
+/// 显式的季集号优先，再匹配第 xx 话、Ep12、SP1，最后才采用独立的数字段。
+pub fn extractEpisodeNumber(name: []const u8) ?f64 {
+    for (name, 0..) |c, i| {
+        if (std.ascii.toLower(c) != 's') continue;
+        var j = i + 1;
+        while (j < name.len and std.ascii.isDigit(name[j])) j += 1;
+        if (j == i + 1 or j == name.len or std.ascii.toLower(name[j]) != 'e') continue;
+        if (episodeDigits(name, j + 1)) |ep| return ep.value;
+    }
+    if (std.mem.find(u8, name, "第")) |p| {
+        if (episodeDigits(name, p + "第".len)) |ep| {
+            for ([_][]const u8{ "话", "話", "集", "回" }) |suffix| {
+                if (std.mem.startsWith(u8, name[ep.end..], suffix)) return ep.value;
             }
         }
     }
-
-    i = 0;
-    while (i + 1 < name.len) : (i += 1) {
-        const c = name[i];
-        if (c == 'E' or c == 'e') {
-            const d = parseDigits.run(name, i + 1) orelse continue;
-            if (d.val > 0 and d.val <= 500 and !is_noise_number.run(d.val)) return @floatFromInt(d.val);
-        }
-        if ((c == 'P' or c == 'p') and i > 0 and (name[i - 1] == 'E' or name[i - 1] == 'e')) {
-            const d = parseDigits.run(name, i + 1) orelse continue;
-            if (d.val > 0 and d.val <= 500 and !is_noise_number.run(d.val)) return @floatFromInt(d.val);
+    for (name, 0..) |c, i| {
+        const lower = std.ascii.toLower(c);
+        if (lower == 'e') {
+            if (episodeDigits(name, i + 1)) |ep| return ep.value;
+        } else if (lower == 'p' and i > 0) {
+            const prev = std.ascii.toLower(name[i - 1]);
+            if (prev != 'e' and prev != 's') continue;
+            if (episodeDigits(name, i + 1)) |ep| return ep.value;
         }
     }
-
     var it = std.mem.tokenizeAny(u8, name, " []-_.(){}");
     while (it.next()) |tok| {
-        if (tok.len == 0) continue;
-        var num_tok = tok;
-        if (num_tok.len > 2 and (num_tok[0] == 'E' or num_tok[0] == 'e') and std.ascii.isDigit(num_tok[1])) {
-            num_tok = num_tok[1..];
-        } else if (num_tok.len > 3 and (num_tok[0] == 'S' or num_tok[0] == 's') and (num_tok[1] == 'P' or num_tok[1] == 'p') and std.ascii.isDigit(num_tok[2])) {
-            // 支持 SP01 / sp1 之类的特典集号。
-            num_tok = num_tok[2..];
-        }
-        const val = std.fmt.parseFloat(f64, num_tok) catch continue;
-        if (val == 0) continue;
-        const iv: i32 = @intFromFloat(val);
-        if (iv <= 0 or iv > 500) continue;
-        if (is_noise_number.run(iv)) continue;
-        return val;
+        if (std.mem.findNone(u8, tok, "0123456789") != null) continue;
+        const start = it.index - tok.len;
+        const ep = episodeDigits(name, start) orelse continue;
+        if (ep.value <= 0 or ep.value > 500) continue;
+        if (ep.value == 264 or ep.value == 265 or ep.value == 420 or ep.value == 480) continue;
+        return ep.value;
     }
-
     return null;
 }
 
-/// 把 Bangumi 的 sort 格式化成“前缀 + 数字”：如 E01 / SP01。
-///
-/// - prefix：建议使用 "E"（正片）或 "SP"（特典）
-/// - 位数由 total 推断
+/// 直接格式化完整集号再补零，避免将 12.5 拼成 120.5 或引入浮点减法误差。
 pub fn formatEpisodeNumberWithPrefix(sort: f64, total: i32, prefix: []const u8, alloc: std.mem.Allocator) ![]u8 {
-    const sort_int: i32 = @intFromFloat(sort);
-    const sort_int_f: f64 = @floatFromInt(sort_int);
-    const has_frac = @abs(sort - sort_int_f) >= 0.0001;
-
-    var digits: usize = 1;
-    if (total >= 10000) digits = 5 else if (total >= 1000) digits = 4 else if (total >= 100) digits = 3 else if (total >= 10) digits = 2;
-
-    var buf = std.ArrayList(u8).empty;
-    defer buf.deinit(alloc);
-
-    try buf.appendSlice(alloc, prefix);
-    const num_text = std.fmt.allocPrint(alloc, "{d}", .{sort_int}) catch return error.OutOfMemory;
-    defer alloc.free(num_text);
-
-    const need_zero = if (digits > num_text.len) digits - num_text.len else 0;
-    var zi: usize = 0;
-    while (zi < need_zero) : (zi += 1) try buf.append(alloc, '0');
-    try buf.appendSlice(alloc, num_text);
-
-    if (has_frac) try buf.print(alloc, "{d}", .{sort - sort_int_f});
-    return buf.toOwnedSlice(alloc);
+    if (!std.math.isFinite(sort)) return error.InvalidEpisodeNumber;
+    var buf: [48]u8 = undefined;
+    const number = try std.fmt.bufPrint(&buf, "{d}", .{sort});
+    const whole_len = std.mem.findScalar(u8, number, '.') orelse number.len;
+    const digits: usize = if (total >= 10000) 5 else if (total >= 1000) 4 else if (total >= 100) 3 else if (total >= 10) 2 else 1;
+    const zeros = if (sort < 0) 0 else digits -| whole_len;
+    return std.fmt.allocPrint(alloc, "{s}{s}{s}", .{ prefix, "0000"[0..zeros], number });
 }
 
 /// 正片默认使用 E 前缀。
@@ -357,22 +257,15 @@ pub fn formatEpisodeNumber(sort: f64, total: i32, alloc: std.mem.Allocator) ![]u
 pub fn similarityScore(a: []const u8, b: []const u8) f64 {
     if (a.len == 0 or b.len == 0) return 0;
 
-    var arena = std.heap.ArenaAllocator.init(std.heap.page_allocator);
-    defer arena.deinit();
-    const alloc = arena.allocator();
-
-    const la = util.asciiLowerCopy(alloc, a) catch return 0;
-    const lb = util.asciiLowerCopy(alloc, b) catch return 0;
-
     var i: usize = 0;
     var j: usize = 0;
     var lcs: usize = 0;
-    while (i < la.len and j < lb.len) {
-        if (la[i] == lb[j]) {
+    while (i < a.len and j < b.len) {
+        if (std.ascii.toLower(a[i]) == std.ascii.toLower(b[j])) {
             lcs += 1;
             i += 1;
             j += 1;
-        } else if (la.len - i > lb.len - j) {
+        } else if (a.len - i > b.len - j) {
             i += 1;
         } else {
             j += 1;
@@ -380,7 +273,7 @@ pub fn similarityScore(a: []const u8, b: []const u8) f64 {
     }
 
     const num: f64 = @floatFromInt(lcs);
-    const denom: f64 = @floatFromInt(std.math.max(la.len, lb.len));
+    const denom: f64 = @floatFromInt(@max(a.len, b.len));
     return num / denom;
 }
 
@@ -409,101 +302,43 @@ pub fn matchFilesToEpisodes(
     videoExts: []const []const u8,
     subtitleExts: []const []const u8,
 ) !MatchResult {
-    var matched = std.AutoHashMap(u64, EpisodeMatch).init(alloc);
-    var used = std.AutoHashMap(usize, void).init(alloc);
+    var result = MatchResult{
+        .matched = std.AutoHashMap(u64, EpisodeMatch).init(alloc),
+        .status = try alloc.alloc(MatchResult.Status, localFiles.len),
+    };
+    errdefer result.deinit(alloc);
+    @memset(result.status, .unnumbered);
+    try result.matched.ensureTotalCapacity(@intCast(episodes.len));
+    for (episodes) |ep| result.matched.putAssumeCapacity(sortKey(ep.sort), .{});
 
-    for (episodes) |ep| {
-        const key = sortKey(ep.sort);
-        if (matched.contains(key)) continue;
-        try matched.put(key, .{ .video = null, .subs = &[_]LocalFileInfo{} });
+    // 按集号直接查询；文件名只解析一次，不再为每集扫描整份文件列表。
+    for (localFiles, 0..) |f, idx| {
+        const num = extractEpisodeNumber(f.name_only) orelse continue;
+        const m = result.matched.getPtr(sortKey(num)) orelse {
+            result.status[idx] = .unknown_number;
+            continue;
+        };
+        if (isVideoExt(f.ext, videoExts)) {
+            // 相同集号的不同压制版本不可兜底分到其它集。稳定选一个，其余保留原名。
+            if (m.video == null or naturalLessThan({}, f, m.video.?)) m.video = f;
+        } else if (isSubtitleExt(f.ext, subtitleExts)) {
+            try m.subs.append(alloc, f);
+        } else continue;
+        result.status[idx] = .matched;
+        result.has_exact_match = true;
     }
-
-    for (episodes) |ep| {
-        const ep_int: i64 = @intFromFloat(ep.sort);
-        const ep_int_f: f64 = @floatFromInt(ep_int);
-        if (@abs(ep.sort - ep_int_f) < 0.001 and ep.sort >= 1.0) {
-            const ep_num = ep.sort;
-            const ep_key = sortKey(ep_num);
-
-            for (localFiles, 0..) |f, idx| {
-                if (used.contains(idx)) continue;
-                const epOpt = extractEpisodeNumber(f.name_only);
-                if (epOpt) |num| {
-                    if (@abs(num - ep_num) < 0.001) {
-                        if (isVideoExt(f.ext, videoExts)) {
-                            if (matched.getPtr(ep_key)) |m| {
-                                if (m.video == null) {
-                                    m.video = f;
-                                    try used.put(idx, {});
-                                }
-                            }
-                        } else if (isSubtitleExt(f.ext, subtitleExts)) {
-                            if (matched.getPtr(ep_key)) |m| {
-                                var list = std.ArrayList(LocalFileInfo).empty;
-                                if (m.subs.len > 0) {
-                                    try list.appendSlice(alloc, m.subs);
-                                    alloc.free(m.subs);
-                                }
-                                try list.append(alloc, f);
-                                m.subs = try list.toOwnedSlice(alloc);
-                                try used.put(idx, {});
-                            }
-                        }
-                    }
-                }
-            }
-        }
-    }
-
-    for (episodes) |ep| {
-        const ep_num = ep.sort;
-        const ep_key = sortKey(ep_num);
-
-        const ep_num_int: i64 = @intFromFloat(ep_num);
-        const ep_num_int_f: f64 = @floatFromInt(ep_num_int);
-        if (@abs(ep_num - ep_num_int_f) >= 0.001 or ep_num == 0.0) {
-            for (localFiles, 0..) |f, idx| {
-                if (used.contains(idx)) continue;
-                const epOpt = extractEpisodeNumber(f.name_only);
-                if (epOpt) |num| {
-                    if (@abs(num - ep_num) < 0.001) {
-                        if (isVideoExt(f.ext, videoExts)) {
-                            if (matched.getPtr(ep_key)) |m| {
-                                if (m.video == null) {
-                                    m.video = f;
-                                    try used.put(idx, {});
-                                }
-                            }
-                        } else if (isSubtitleExt(f.ext, subtitleExts)) {
-                            if (matched.getPtr(ep_key)) |m| {
-                                var list = std.ArrayList(LocalFileInfo).empty;
-                                if (m.subs.len > 0) {
-                                    try list.appendSlice(alloc, m.subs);
-                                    alloc.free(m.subs);
-                                }
-                                try list.append(alloc, f);
-                                m.subs = try list.toOwnedSlice(alloc);
-                                try used.put(idx, {});
-                            }
-                        }
-                    }
-                }
-            }
-        }
-    }
-
-    return .{ .matched = matched, .used = used };
+    return result;
 }
 
 /// 对剩余未匹配文件做“顺序兜底分配”：按自然排序把视频/字幕依次分配给 episode。
 fn assignRemainingFiles(
     alloc: std.mem.Allocator,
     matched: *std.AutoHashMap(u64, EpisodeMatch),
-    used: *std.AutoHashMap(usize, void),
     remainingVideos: []LocalFileInfo,
     remainingSubs: []LocalFileInfo,
     episodes: []api.Episode,
 ) !void {
+    if (remainingVideos.len == 0 and remainingSubs.len == 0) return;
     var videoIdx: usize = 0;
     var subIdx: usize = 0;
 
@@ -537,15 +372,10 @@ fn assignRemainingFiles(
         if (matched.getPtr(ep_key)) |m| {
             if (m.video == null and videoIdx < remainingVideos.len) {
                 m.video = remainingVideos[videoIdx];
-                try used.put(videoIdx, {});
                 videoIdx += 1;
             }
-            if (m.subs.len == 0 and subIdx < remainingSubs.len) {
-                var list = std.ArrayList(LocalFileInfo).empty;
-                defer list.deinit(alloc);
-                try list.append(alloc, remainingSubs[subIdx]);
-                m.subs = try list.toOwnedSlice(alloc);
-                try used.put(subIdx, {});
+            if (m.subs.items.len == 0 and subIdx < remainingSubs.len) {
+                try m.subs.append(alloc, remainingSubs[subIdx]);
                 subIdx += 1;
             }
         }
@@ -561,89 +391,68 @@ fn buildEpisodeCache(
     prefix: []const u8,
 ) !std.StringHashMap(CachedEpisodeInfo) {
     var result = std.StringHashMap(CachedEpisodeInfo).init(alloc);
-
+    errdefer {
+        var it = result.iterator();
+        while (it.next()) |entry| {
+            alloc.free(entry.key_ptr.*);
+            entry.value_ptr.deinit(alloc);
+        }
+        result.deinit();
+    }
+    try result.ensureTotalCapacity(@intCast(episodes.len));
     for (episodes) |ep| {
         const key = try formatEpisodeNumberWithPrefix(ep.sort, total, prefix, alloc);
-        const ep_key = sortKey(ep.sort);
+        errdefer alloc.free(key);
+        var info = CachedEpisodeInfo{
+            .bangumi_sort = ep.sort,
+            .bangumi_name = try alloc.dupe(u8, ep.name),
+            .video_src = null,
+            .video_dst = null,
+            .subtitles = std.StringHashMap([]const u8).init(alloc),
+        };
+        errdefer info.deinit(alloc);
+        const m = matched.get(sortKey(ep.sort)).?;
+        if (m.video != null or m.subs.items.len > 0) {
+            const clean = try util.sanitizeFilename(alloc, ep.name);
+            defer alloc.free(clean);
+            const base = try std.fmt.allocPrint(alloc, "{s} - {s}", .{ key, clean });
+            defer alloc.free(base);
 
-        const cleanEpName = try util.sanitizeFilename(alloc, ep.name);
-        defer alloc.free(cleanEpName);
-        const newBaseName = try std.fmt.allocPrint(alloc, "{s} - {s}", .{ key, cleanEpName });
-        defer alloc.free(newBaseName);
-
-        var video_src: ?[]const u8 = null;
-        var video_dst: ?[]const u8 = null;
-        var subtitles = std.StringHashMap([]const u8).init(alloc);
-        errdefer {
-            if (video_src) |v| alloc.free(v);
-            if (video_dst) |v| alloc.free(v);
-            var it = subtitles.iterator();
-            while (it.next()) |e| {
-                alloc.free(e.key_ptr.*);
-                alloc.free(e.value_ptr.*);
+            if (m.video) |video| {
+                info.video_src = try alloc.dupe(u8, video.rel_path);
+                info.video_dst = try destination(alloc, video.rel_path, base, video.ext);
             }
-            subtitles.deinit();
-        }
-
-        var video_stem: []const u8 = "";
-        if (matched.get(ep_key)) |m| {
-            if (m.video) |v| {
-                video_stem = v.name_only;
-                video_src = try alloc.dupe(u8, v.rel_path);
-
-                const dst_file = try std.fmt.allocPrint(alloc, "{s}{s}", .{ newBaseName, v.ext });
-                defer alloc.free(dst_file);
-                if (std.fs.path.dirname(v.rel_path)) |dirp| {
-                    video_dst = try std.fs.path.join(alloc, &[_][]const u8{ dirp, dst_file });
-                } else {
-                    video_dst = try alloc.dupe(u8, dst_file);
-                }
-            } else if (m.subs.len > 0) {
-                video_stem = m.subs[0].name_only;
-            }
-
-            for (m.subs) |s| {
-                const src_sub = try alloc.dupe(u8, s.rel_path);
-
-                const sub_base = std.fs.path.basename(s.rel_path);
-                const suffix = getSubtitleSuffix(sub_base, if (video_stem.len > 0) video_stem else s.name_only);
-
-                const dst_file = try std.fmt.allocPrint(alloc, "{s}{s}", .{ newBaseName, suffix });
-                defer alloc.free(dst_file);
-                const dst_sub = if (std.fs.path.dirname(s.rel_path)) |dirp|
-                    try std.fs.path.join(alloc, &[_][]const u8{ dirp, dst_file })
-                else
-                    try alloc.dupe(u8, dst_file);
-
-                subtitles.put(src_sub, dst_sub) catch {
-                    alloc.free(src_sub);
-                    alloc.free(dst_sub);
-                };
+            for (m.subs.items) |sub| {
+                const filename = std.Io.Dir.path.basename(sub.rel_path);
+                const stem = if (m.video) |video| video.name_only else "";
+                const suffix = getSubtitleSuffix(filename, stem);
+                const src = try alloc.dupe(u8, sub.rel_path);
+                errdefer alloc.free(src);
+                const dst = try destination(alloc, sub.rel_path, base, suffix);
+                errdefer alloc.free(dst);
+                if (info.subtitles.contains(src)) return error.DuplicateSubtitle;
+                try info.subtitles.put(src, dst);
             }
         }
 
-        if (result.getPtr(key)) |old_entry| {
+        if (result.getPtr(key)) |old| {
             alloc.free(key);
-            old_entry.deinit(alloc);
-            old_entry.* = .{
-                .bangumi_sort = ep.sort,
-                .bangumi_name = try alloc.dupe(u8, ep.name),
-                .video_src = video_src,
-                .video_dst = video_dst,
-                .subtitles = subtitles,
-            };
+            old.deinit(alloc);
+            old.* = info;
         } else {
-            try result.put(key, .{
-                .bangumi_sort = ep.sort,
-                .bangumi_name = try alloc.dupe(u8, ep.name),
-                .video_src = video_src,
-                .video_dst = video_dst,
-                .subtitles = subtitles,
-            });
+            result.putAssumeCapacityNoClobber(key, info);
         }
     }
-
     return result;
+}
+
+fn destination(alloc: std.mem.Allocator, src: []const u8, base: []const u8, suffix: []const u8) ![]u8 {
+    const file = try std.fmt.allocPrint(alloc, "{s}{s}", .{ base, suffix });
+    if (std.Io.Dir.path.dirname(src)) |dir| {
+        defer alloc.free(file);
+        return std.Io.Dir.path.join(alloc, &.{ dir, file });
+    }
+    return file;
 }
 
 /// 从本地扫描文件构建 episodes cache：匹配 + 兜底分配 + 生成 dst 相对路径。
@@ -655,29 +464,7 @@ pub fn buildEpisodeCacheFromLocalFiles(
     subtitleExts: []const []const u8,
     total: i32,
 ) !std.StringHashMap(CachedEpisodeInfo) {
-    var matched_used = try matchFilesToEpisodes(alloc, episodes, localFiles, videoExts, subtitleExts);
-    defer matched_used.deinit(alloc);
-
-    var remainingVideos = std.ArrayList(LocalFileInfo).empty;
-    defer remainingVideos.deinit(alloc);
-    var remainingSubs = std.ArrayList(LocalFileInfo).empty;
-    defer remainingSubs.deinit(alloc);
-
-    for (localFiles, 0..) |f, idx| {
-        if (matched_used.used.contains(idx)) continue;
-        if (isVideoExt(f.ext, videoExts)) {
-            try remainingVideos.append(alloc, f);
-        } else if (isSubtitleExt(f.ext, subtitleExts)) {
-            try remainingSubs.append(alloc, f);
-        }
-    }
-
-    std.sort.block(LocalFileInfo, remainingVideos.items, {}, naturalLessThan);
-    std.sort.block(LocalFileInfo, remainingSubs.items, {}, naturalLessThan);
-
-    try assignRemainingFiles(alloc, &matched_used.matched, &matched_used.used, remainingVideos.items, remainingSubs.items, episodes);
-
-    return try buildEpisodeCache(alloc, &matched_used.matched, episodes, total, "E");
+    return buildEpisodeCacheFromLocalFilesWithPrefix(alloc, episodes, localFiles, videoExts, subtitleExts, total, "E");
 }
 
 /// 与 buildEpisodeCacheFromLocalFiles 相同，但允许自定义前缀（如 "SP"）。
@@ -699,7 +486,12 @@ fn buildEpisodeCacheFromLocalFilesWithPrefix(
     defer remainingSubs.deinit(alloc);
 
     for (localFiles, 0..) |f, idx| {
-        if (matched_used.used.contains(idx)) continue;
+        // 整季编号偏移时保留顺序兜底；已有同号命中时，不把 E04 填入缺失的 E02。
+        switch (matched_used.status[idx]) {
+            .matched => continue,
+            .unknown_number => if (matched_used.has_exact_match) continue,
+            .unnumbered => {},
+        }
         if (isVideoExt(f.ext, videoExts)) {
             try remainingVideos.append(alloc, f);
         } else if (isSubtitleExt(f.ext, subtitleExts)) {
@@ -710,7 +502,7 @@ fn buildEpisodeCacheFromLocalFilesWithPrefix(
     std.sort.block(LocalFileInfo, remainingVideos.items, {}, naturalLessThan);
     std.sort.block(LocalFileInfo, remainingSubs.items, {}, naturalLessThan);
 
-    try assignRemainingFiles(alloc, &matched_used.matched, &matched_used.used, remainingVideos.items, remainingSubs.items, episodes);
+    try assignRemainingFiles(alloc, &matched_used.matched, remainingVideos.items, remainingSubs.items, episodes);
 
     return try buildEpisodeCache(alloc, &matched_used.matched, episodes, total, prefix);
 }
@@ -731,6 +523,8 @@ pub fn buildTempSeasonInfoForRename(
     subtitleExts: []const []const u8,
     prefix: []const u8,
 ) !CachedSeasonInfo {
+    const name = try alloc.dupe(u8, season_name);
+    errdefer alloc.free(name);
     const eps_cache = try buildEpisodeCacheFromLocalFilesWithPrefix(
         alloc,
         episodes.items,
@@ -743,8 +537,78 @@ pub fn buildTempSeasonInfoForRename(
 
     return .{
         .bangumi_season_id = season_id,
-        .bangumi_season_name = try alloc.dupe(u8, season_name),
+        .bangumi_season_name = name,
         .total_bangumi_episodes = @intCast(episodes.items.len),
         .episodes = eps_cache,
     };
+}
+
+test "episode parser and formatter preserve fractional numbers" {
+    const t = std.testing;
+    const cleaned = try getCleanedBaseName(t.allocator, ".Example...104.X264.1080P.Web-DL.AAC");
+    defer t.allocator.free(cleaned);
+    try t.expectEqualStrings("Example.104", cleaned);
+    try t.expectEqual(@as(?f64, 12.5), extractEpisodeNumber("Title.S01E12.5.1080p"));
+    try t.expectEqual(@as(?f64, 12.5), extractEpisodeNumber("第12.5话"));
+    try t.expectEqual(@as(?f64, 12.5), extractEpisodeNumber("Title - [12.5]"));
+    try t.expectEqual(@as(?f64, 12), extractEpisodeNumber("Title.Ep12.720p"));
+    try t.expectEqual(@as(?f64, 1), extractEpisodeNumber("SP1"));
+    try t.expectEqualStrings(".ass", getSubtitleSuffix("Anime.S01E01.ass", ""));
+    try t.expectEqualStrings(".en.forced.ass", getSubtitleSuffix("Anime.S01E01.en.forced.ass", "anime.s01e01"));
+    try t.expectEqual(@as(?f64, 264), extractEpisodeNumber("S01E264"));
+    try t.expectEqual(null, extractEpisodeNumber("NaN.9999999999999999999999.1080p.x264"));
+    const number = try formatEpisodeNumberWithPrefix(2.5, 12, "SP", t.allocator);
+    defer t.allocator.free(number);
+    try t.expectEqualStrings("SP02.5", number);
+}
+
+fn testFile(name: []const u8) LocalFileInfo {
+    return .{
+        .name_only = std.Io.Dir.path.stem(name),
+        .rel_path = name,
+        .full_path = name,
+        .ext = std.Io.Dir.path.extension(name),
+    };
+}
+
+test "natural ordering compares arbitrarily long numbers without parsing integers" {
+    const t = std.testing;
+    try t.expect(naturalCompare(testFile("Show 2.mkv"), testFile("Show 10.mkv")) < 0);
+    try t.expect(naturalCompare(testFile("show 99999999999.mkv"), testFile("Show 100000000000.mkv")) < 0);
+}
+
+fn testMatchAllocations(alloc: std.mem.Allocator) !void {
+    var episodes = [_]api.Episode{
+        .{ .sort = 1, .name = "第一话" },
+        .{ .sort = 1.5, .name = "番外" },
+        .{ .sort = 2, .name = "第二话" },
+    };
+    var files = [_]LocalFileInfo{
+        testFile("Other.S01E01.mkv"),
+        testFile("Anime.S01E01.mkv"),
+        testFile("Anime.S01E01.sc.ass"),
+        testFile("Anime.S01E01.tc.ass"),
+        testFile("Anime.S01E01.5.mkv"),
+        testFile("Anime.S01E04.mkv"),
+        testFile("Anime.S01E04.ass"),
+    };
+    var result = try buildEpisodeCacheFromLocalFiles(alloc, &episodes, &files, &util.default_video_exts, &util.default_subtitle_exts, 3);
+    defer {
+        var it = result.iterator();
+        while (it.next()) |entry| {
+            alloc.free(entry.key_ptr.*);
+            entry.value_ptr.deinit(alloc);
+        }
+        result.deinit();
+    }
+    const first = result.get("E1").?;
+    try std.testing.expectEqualStrings("Anime.S01E01.mkv", first.video_src.?);
+    try std.testing.expectEqual(2, first.subtitles.count());
+    try std.testing.expectEqualStrings("E1.5 - 番外.mkv", result.get("E1.5").?.video_dst.?);
+    try std.testing.expectEqual(null, result.get("E2").?.video_src);
+    try std.testing.expectEqual(0, result.get("E2").?.subtitles.count());
+}
+
+test "duplicate encodes never fill another episode and matching handles allocation failures" {
+    try std.testing.checkAllAllocationFailures(std.testing.allocator, testMatchAllocations, .{});
 }

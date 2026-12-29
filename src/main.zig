@@ -7,6 +7,9 @@ const log = @import("io/log.zig");
 
 comptime {
     if (builtin.is_test) {
+        _ = app;
+        _ = @import("io/link.zig");
+        _ = @import("io/scan.zig");
         _ = @import("runtime/resolver.zig");
         _ = @import("services/api.zig");
         _ = @import("io/config.zig");
@@ -18,13 +21,9 @@ comptime {
 /// 程序入口。
 ///
 /// 只负责：解析参数、初始化日志、执行一次完整流程。
-pub fn main() !void {
-    var gpa = std.heap.GeneralPurposeAllocator(.{}){};
-    defer _ = gpa.deinit();
-    const alloc = gpa.allocator();
-
-    const args = try std.process.argsAlloc(alloc);
-    defer std.process.argsFree(alloc, args);
+pub fn main(init: std.process.Init) !void {
+    const alloc = init.gpa;
+    const args = try init.minimal.args.toSlice(init.arena.allocator());
 
     const cli = config.parseCliOptions(args) catch |err| switch (err) {
         error.ShowUsage => {
@@ -41,10 +40,9 @@ pub fn main() !void {
             printUsage();
             return err;
         },
-        else => return err,
     };
 
-    var cfg = config.loadFromFile(alloc, cli.config_path) catch |err| {
+    var cfg = config.loadFromFile(init.io, alloc, cli.config_path, init.environ_map.get("OPENROUTER_API_KEY") orelse "") catch |err| {
         if (err == error.FileNotFound) {
             std.debug.print("[ERROR] 配置文件不存在: {s}\n", .{cli.config_path});
             printUsage();
@@ -53,10 +51,10 @@ pub fn main() !void {
     };
     defer config.deinit(&cfg, alloc);
 
-    try log.init(alloc, cfg.debug, cfg.log_dir);
+    try log.init(init.io, alloc, cfg.debug, cfg.log_dir);
     defer log.deinit();
 
-    try app.run(alloc, cfg);
+    try app.run(init.io, alloc, cfg);
 }
 
 fn printUsage() void {

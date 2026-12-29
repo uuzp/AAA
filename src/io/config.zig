@@ -29,7 +29,7 @@ const DEFAULT_PROMPT_TEMPLATE =
     \\根据以下文件夹名称，识别动画名称并返回JSON格式：
     \\文件夹名：{s}
     \\
-    \\请返回格式：{{"anime_name": "识别到的动画名称"}}
+    \\请返回格式：{"anime_name": "识别到的动画名称"}
 ;
 
 pub const CliOptions = struct {
@@ -39,15 +39,15 @@ pub const CliOptions = struct {
 pub const default_config_path = "config.toml";
 
 /// 从config.toml加载配置
-pub fn loadFromFile(alloc: std.mem.Allocator, path: []const u8) !AppConfig {
-    var cfg = try defaultConfig(alloc);
+pub fn loadFromFile(io: std.Io, alloc: std.mem.Allocator, path: []const u8, env_key: []const u8) !AppConfig {
+    var cfg = try getDefault(alloc, env_key);
     errdefer deinit(&cfg, alloc);
 
-    const data = try std.fs.cwd().readFileAlloc(alloc, path, 1024 * 1024);
+    const data = try std.Io.Dir.cwd().readFileAlloc(io, path, alloc, .limited(1024 * 1024));
     defer alloc.free(data);
 
     var section: []const u8 = "";
-    var it = std.mem.splitScalar(u8, data, '\n');
+    var it = std.mem.splitScalar(u8, if (std.mem.startsWith(u8, data, "\xef\xbb\xbf")) data[3..] else data, '\n');
 
     var pending_multiline_key: ?[]const u8 = null;
     var pending_multiline_section: []const u8 = "";
@@ -68,12 +68,9 @@ pub fn loadFromFile(alloc: std.mem.Allocator, path: []const u8) !AppConfig {
 
         // 正在解析 """ 多行字符串
         if (pending_multiline_key) |k| {
-            if (std.mem.indexOf(u8, raw_line, "\"\"\"")) |end_idx| {
+            if (std.mem.find(u8, raw_line, "\"\"\"")) |end_idx| {
                 try pending_multiline_buf.appendSlice(alloc, raw_line[0..end_idx]);
-                const value = try pending_multiline_buf.toOwnedSlice(alloc);
-                pending_multiline_buf.clearRetainingCapacity();
-                try applyTomlKeyValue(alloc, &cfg, pending_multiline_section, k, .{ .string = value }, false);
-                alloc.free(value);
+                try applyTomlKeyValue(alloc, &cfg, pending_multiline_section, k, .{ .string = pending_multiline_buf.items });
                 pending_multiline_key = null;
                 continue;
             } else {
@@ -89,13 +86,10 @@ pub fn loadFromFile(alloc: std.mem.Allocator, path: []const u8) !AppConfig {
             const line = std.mem.trim(u8, cleaned, &std.ascii.whitespace);
             if (line.len == 0) continue;
 
-            try parseTomlStringArrayLine(alloc, &pending_array_items, line);
-            if (std.mem.indexOfScalar(u8, line, ']') != null) {
-                const owned = try pending_array_items.toOwnedSlice(alloc);
+            if (try parseTomlStringArrayLine(alloc, &pending_array_items, line)) {
+                try applyTomlKeyValue(alloc, &cfg, pending_array_section, k, .{ .string_array = pending_array_items.items });
+                for (pending_array_items.items) |item| alloc.free(item);
                 pending_array_items.clearRetainingCapacity();
-                try applyTomlKeyValue(alloc, &cfg, pending_array_section, k, .{ .string_array = owned }, true);
-                for (owned) |s| alloc.free(s);
-                alloc.free(owned);
                 pending_array_key = null;
             }
             continue;
@@ -110,7 +104,7 @@ pub fn loadFromFile(alloc: std.mem.Allocator, path: []const u8) !AppConfig {
             continue;
         }
 
-        const eq_idx = std.mem.indexOfScalar(u8, line, '=') orelse continue;
+        const eq_idx = std.mem.findScalar(u8, line, '=') orelse continue;
         const key = std.mem.trim(u8, line[0..eq_idx], &std.ascii.whitespace);
         var value_src = std.mem.trim(u8, line[eq_idx + 1 ..], &std.ascii.whitespace);
         if (key.len == 0) continue;
@@ -118,11 +112,8 @@ pub fn loadFromFile(alloc: std.mem.Allocator, path: []const u8) !AppConfig {
         // """ 多行字符串
         if (std.mem.startsWith(u8, value_src, "\"\"\"")) {
             value_src = value_src[3..];
-            if (std.mem.indexOf(u8, value_src, "\"\"\"")) |end_idx| {
-                const chunk = value_src[0..end_idx];
-                const owned = try alloc.dupe(u8, chunk);
-                defer alloc.free(owned);
-                try applyTomlKeyValue(alloc, &cfg, section, key, .{ .string = owned }, false);
+            if (std.mem.find(u8, value_src, "\"\"\"")) |end_idx| {
+                try applyTomlKeyValue(alloc, &cfg, section, key, .{ .string = value_src[0..end_idx] });
             } else {
                 pending_multiline_key = key;
                 pending_multiline_section = section;
@@ -138,14 +129,10 @@ pub fn loadFromFile(alloc: std.mem.Allocator, path: []const u8) !AppConfig {
             pending_array_key = key;
             pending_array_section = section;
             pending_array_items.clearRetainingCapacity();
-            try parseTomlStringArrayLine(alloc, &pending_array_items, value_src);
-            if (std.mem.indexOfScalar(u8, value_src, ']') != null) {
-                // 单行完成
-                const owned = try pending_array_items.toOwnedSlice(alloc);
+            if (try parseTomlStringArrayLine(alloc, &pending_array_items, value_src)) {
+                try applyTomlKeyValue(alloc, &cfg, pending_array_section, key, .{ .string_array = pending_array_items.items });
+                for (pending_array_items.items) |item| alloc.free(item);
                 pending_array_items.clearRetainingCapacity();
-                try applyTomlKeyValue(alloc, &cfg, section, key, .{ .string_array = owned }, true);
-                for (owned) |s| alloc.free(s);
-                alloc.free(owned);
                 pending_array_key = null;
             }
             continue;
@@ -154,17 +141,23 @@ pub fn loadFromFile(alloc: std.mem.Allocator, path: []const u8) !AppConfig {
         if (value_src.len > 0 and value_src[0] == '"') {
             const owned = try parseTomlStringOwned(alloc, value_src);
             defer alloc.free(owned);
-            try applyTomlKeyValue(alloc, &cfg, section, key, .{ .string = owned }, false);
+            try applyTomlKeyValue(alloc, &cfg, section, key, .{ .string = owned });
             continue;
         }
 
         if (std.ascii.eqlIgnoreCase(value_src, "true") or std.ascii.eqlIgnoreCase(value_src, "false")) {
             const b = std.ascii.eqlIgnoreCase(value_src, "true");
-            try applyTomlKeyValue(alloc, &cfg, section, key, .{ .boolean = b }, false);
+            try applyTomlKeyValue(alloc, &cfg, section, key, .{ .boolean = b });
             continue;
         }
     }
 
+    if (pending_array_key != null or pending_multiline_key != null) return error.InvalidToml;
+    if (cfg.base.len == 0 or cfg.anime.len == 0) return error.InvalidPathConfiguration;
+    for (cfg.special_folders) |name| {
+        if (name.len == 0 or std.mem.eql(u8, name, ".") or std.mem.eql(u8, name, "..") or
+            std.mem.findAny(u8, name, "/\\:\x00") != null) return error.InvalidSpecialFolder;
+    }
     try resolvePathsRelativeToConfig(alloc, path, &cfg);
 
     return cfg;
@@ -172,26 +165,36 @@ pub fn loadFromFile(alloc: std.mem.Allocator, path: []const u8) !AppConfig {
 
 /// 获取默认配置（分配所有字段；调用方必须 deinit）
 pub fn defaultConfig(alloc: std.mem.Allocator) !AppConfig {
-    return getDefault(alloc);
+    return getDefault(alloc, "");
 }
 
-/// 获取默认配置
-fn getDefault(alloc: std.mem.Allocator) !AppConfig {
-    return AppConfig{
-        .base = try alloc.dupe(u8, DEFAULT_BASE),
-        .anime = try alloc.dupe(u8, DEFAULT_ANIME),
-        .cache_dir = try alloc.dupe(u8, DEFAULT_CACHE_DIR),
-        .log_dir = try alloc.dupe(u8, DEFAULT_LOG_DIR),
+fn getDefault(alloc: std.mem.Allocator, env_key: []const u8) !AppConfig {
+    var cfg: AppConfig = .{
+        .base = "",
+        .anime = "",
+        .cache_dir = "",
+        .log_dir = "",
         .use_cn = true,
         .debug = false,
-        .llm_url = try alloc.dupe(u8, DEFAULT_LLM_URL),
-        .llm_api_key = std.process.getEnvVarOwned(alloc, "OPENROUTER_API_KEY") catch try alloc.dupe(u8, ""),
-        .llm_model = try alloc.dupe(u8, DEFAULT_LLM_MODEL),
-        .llm_prompt_template = try alloc.dupe(u8, DEFAULT_PROMPT_TEMPLATE),
-        .bangumi_user_agent = try alloc.dupe(u8, DEFAULT_BANGUMI_UA),
-        .filter_custom_rules = try alloc.alloc([]const u8, 0),
-        .special_folders = try alloc.alloc([]const u8, 0),
+        .llm_url = "",
+        .llm_api_key = "",
+        .llm_model = "",
+        .llm_prompt_template = "",
+        .bangumi_user_agent = "",
+        .filter_custom_rules = &.{},
+        .special_folders = &.{},
     };
+    errdefer deinit(&cfg, alloc);
+    cfg.base = try alloc.dupe(u8, DEFAULT_BASE);
+    cfg.anime = try alloc.dupe(u8, DEFAULT_ANIME);
+    cfg.cache_dir = try alloc.dupe(u8, DEFAULT_CACHE_DIR);
+    cfg.log_dir = try alloc.dupe(u8, DEFAULT_LOG_DIR);
+    cfg.llm_url = try alloc.dupe(u8, DEFAULT_LLM_URL);
+    cfg.llm_api_key = try alloc.dupe(u8, env_key);
+    cfg.llm_model = try alloc.dupe(u8, DEFAULT_LLM_MODEL);
+    cfg.llm_prompt_template = try alloc.dupe(u8, DEFAULT_PROMPT_TEMPLATE);
+    cfg.bangumi_user_agent = try alloc.dupe(u8, DEFAULT_BANGUMI_UA);
+    return cfg;
 }
 
 /// 解析启动参数，只接受配置文件路径。
@@ -201,29 +204,14 @@ fn getDefault(alloc: std.mem.Allocator) !AppConfig {
 /// - `--config path` / `-c path`
 /// - 单个位置参数作为配置文件路径
 pub fn parseCliOptions(args: []const [:0]const u8) !CliOptions {
-    var config_path: []const u8 = default_config_path;
-    var seen_positional = false;
-
-    if (args.len > 1) {
-        var i: usize = 1;
-        while (i < args.len) : (i += 1) {
-            const arg = std.mem.sliceTo(args[i], 0);
-            if (std.mem.eql(u8, arg, "--config") or std.mem.eql(u8, arg, "-c")) {
-                i += 1;
-                if (i >= args.len) return error.MissingConfigPath;
-                config_path = std.mem.sliceTo(args[i], 0);
-                continue;
-            }
-            if (std.mem.eql(u8, arg, "--help") or std.mem.eql(u8, arg, "-h")) {
-                return error.ShowUsage;
-            }
-            if (seen_positional) return error.UnexpectedArgument;
-            config_path = arg;
-            seen_positional = true;
-        }
-    }
-
-    return .{ .config_path = config_path };
+    if (args.len <= 1) return .{ .config_path = default_config_path };
+    const arg = args[1];
+    if (std.mem.eql(u8, arg, "--help") or std.mem.eql(u8, arg, "-h")) return error.ShowUsage;
+    const flag = std.mem.eql(u8, arg, "--config") or std.mem.eql(u8, arg, "-c");
+    const index: usize = if (flag) 2 else 1;
+    if (args.len <= index or args[index].len == 0) return error.MissingConfigPath;
+    if (args.len != index + 1 or args[index][0] == '-') return error.UnexpectedArgument;
+    return .{ .config_path = args[index] };
 }
 
 /// 释放 `AppConfig` 内所有由 `alloc` 分配的字段。
@@ -275,23 +263,22 @@ fn stripTomlComments(line: []const u8) []const u8 {
     return line;
 }
 
-/// 替换一个 owned string 字段（先 free 旧值，再 dupe 新值）。
+// 先完整分配，再替换，确保分配失败时旧配置仍可释放。
 fn replaceOwnedString(alloc: std.mem.Allocator, dst: *[]const u8, src: []const u8) !void {
+    const copy = try alloc.dupe(u8, src);
     alloc.free(dst.*);
-    dst.* = try alloc.dupe(u8, src);
+    dst.* = copy;
 }
 
-/// 替换一个 owned string array 字段（深拷贝；先释放旧数组及其元素）。
 fn replaceOwnedStringArray(alloc: std.mem.Allocator, dst: *[]const []const u8, src: []const []const u8) !void {
-    for (dst.*) |s| alloc.free(s);
-    alloc.free(dst.*);
-
-    var out = try alloc.alloc([]const u8, src.len);
-    errdefer {
-        for (out) |s| alloc.free(s);
-        alloc.free(out);
+    const out = try alloc.alloc([]const u8, src.len);
+    errdefer alloc.free(out);
+    for (src, 0..) |s, i| {
+        errdefer for (out[0..i]) |item| alloc.free(item);
+        out[i] = try alloc.dupe(u8, s);
     }
-    for (src, 0..) |s, i| out[i] = try alloc.dupe(u8, s);
+    for (dst.*) |item| alloc.free(item);
+    alloc.free(dst.*);
     dst.* = out;
 }
 
@@ -303,10 +290,10 @@ fn resolvePathsRelativeToConfig(alloc: std.mem.Allocator, config_path: []const u
 }
 
 fn resolveOwnedPathField(alloc: std.mem.Allocator, config_path: []const u8, field: *[]const u8) !void {
-    if (std.fs.path.isAbsolute(field.*)) return;
+    if (std.Io.Dir.path.isAbsolute(field.*)) return;
 
-    const config_dir = std.fs.path.dirname(config_path) orelse ".";
-    const resolved = try std.fs.path.resolve(alloc, &[_][]const u8{ config_dir, field.* });
+    const config_dir = std.Io.Dir.path.dirname(config_path) orelse ".";
+    const resolved = try std.Io.Dir.path.resolveAlloc(alloc, &[_][]const u8{ config_dir, field.* });
     alloc.free(field.*);
     field.* = resolved;
 }
@@ -327,10 +314,7 @@ fn applyTomlKeyValue(
     section: []const u8,
     key: []const u8,
     value: TomlValue,
-    value_is_temp_array: bool,
 ) !void {
-    _ = value_is_temp_array;
-
     if (std.mem.eql(u8, section, "paths")) {
         if (std.mem.eql(u8, key, "base")) {
             if (value == .string) try replaceOwnedString(alloc, &cfg.base, value.string);
@@ -429,15 +413,16 @@ fn parseTomlStringOwned(alloc: std.mem.Allocator, src: []const u8) ![]const u8 {
 /// 解析 TOML 字符串数组的一行，并把解析到的元素追加到 `out`。
 ///
 /// 允许数组跨多行：调用方会不断喂入行内容，直到遇到 `]`。
-fn parseTomlStringArrayLine(alloc: std.mem.Allocator, out: *std.ArrayList([]const u8), line: []const u8) !void {
+fn parseTomlStringArrayLine(alloc: std.mem.Allocator, out: *std.ArrayList([]const u8), line: []const u8) !bool {
     // 允许行内出现 [ 或 ]，以及字符串元素与逗号。
     var i: usize = 0;
     while (i < line.len) : (i += 1) {
+        if (line[i] == ']') return true;
         if (line[i] != '"') continue;
         const rest = line[i..];
         const s = try parseTomlStringOwned(alloc, rest);
-        defer alloc.free(s);
-        try out.append(alloc, try alloc.dupe(u8, s));
+        errdefer alloc.free(s);
+        try out.append(alloc, s);
 
         // 前进到字符串结束（包含 escape）
         var j: usize = 1;
@@ -458,6 +443,7 @@ fn parseTomlStringArrayLine(alloc: std.mem.Allocator, out: *std.ArrayList([]cons
         }
         i += j;
     }
+    return false;
 }
 
 test "parseCliOptions: default config" {
@@ -476,4 +462,51 @@ test "parseCliOptions: positional config path" {
     const args = [_][:0]const u8{ "aaa", "alt-config.toml" };
     const opts = try parseCliOptions(args[0..]);
     try std.testing.expectEqualStrings("alt-config.toml", opts.config_path);
+}
+
+test "reject repeated config options, missing paths and unknown flags" {
+    const t = std.testing;
+    try t.expectError(error.UnexpectedArgument, parseCliOptions(&.{ "aaa", "-c", "a", "b" }));
+    try t.expectError(error.UnexpectedArgument, parseCliOptions(&.{ "aaa", "a", "--config", "b" }));
+    try t.expectError(error.UnexpectedArgument, parseCliOptions(&.{ "aaa", "-c", "a", "-c", "b" }));
+    try t.expectError(error.UnexpectedArgument, parseCliOptions(&.{ "aaa", "--bad" }));
+    try t.expectError(error.MissingConfigPath, parseCliOptions(&.{ "aaa", "-c" }));
+    try t.expectError(error.ShowUsage, parseCliOptions(&.{ "aaa", "-h" }));
+}
+
+test "config resolves paths, keeps quoted brackets in arrays and rejects incomplete values" {
+    const t = std.testing;
+    const alloc = t.allocator;
+    var tmp = t.tmpDir(.{});
+    defer tmp.cleanup();
+    const root = try tmp.dir.realPathFileAlloc(t.io, ".", alloc);
+    defer alloc.free(root);
+    const path = try std.Io.Dir.path.join(alloc, &.{ root, "config.toml" });
+    defer alloc.free(path);
+    try tmp.dir.writeFile(t.io, .{ .sub_path = "config.toml", .data =
+        \\[paths]
+        \\base = "source"
+        \\anime = "library"
+        \\[filter]
+        \\custom_rules = [
+        \\  "[0-9]+", # not the closing bracket
+        \\  "#tag",
+        \\]
+        \\[llm]
+        \\api_key = ""
+    });
+    var cfg = try loadFromFile(t.io, alloc, path, "from-env");
+    defer deinit(&cfg, alloc);
+    const expected = try std.Io.Dir.path.join(alloc, &.{ root, "source" });
+    defer alloc.free(expected);
+    try t.expectEqualStrings(expected, cfg.base);
+    try t.expectEqualStrings("from-env", cfg.llm_api_key);
+    try t.expectEqual(2, cfg.filter_custom_rules.len);
+    try t.expectEqualStrings("#tag", cfg.filter_custom_rules[1]);
+    for ([_][]const u8{ "[filter]\ncustom_rules = [\"[ab]\"", "[llm]\nprompt_template = \"\"\"unfinished" }) |bad| {
+        try tmp.dir.writeFile(t.io, .{ .sub_path = "config.toml", .data = bad });
+        try t.expectError(error.InvalidToml, loadFromFile(t.io, alloc, path, ""));
+    }
+    try tmp.dir.writeFile(t.io, .{ .sub_path = "config.toml", .data = "[specials]\nfolders = [\"../input\"]" });
+    try t.expectError(error.InvalidSpecialFolder, loadFromFile(t.io, alloc, path, ""));
 }

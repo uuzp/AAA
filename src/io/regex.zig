@@ -83,18 +83,19 @@ pub const Regex = struct {
         alloc.free(self.insts);
     }
 
-    /// 从 input 的 start_pos 开始查找第一个匹配区间。
-    ///
-    /// 返回：{ start, end }，其中 end 为匹配结束位置（不含）。
-    pub fn findFirst(self: *const Regex, input: []const u8, start_pos: usize) ?struct { start: usize, end: usize } {
-        if (start_pos > input.len) return null;
+    const Match = struct { start: usize, end: usize };
 
-        var s: usize = start_pos;
+    pub fn findFirst(self: *const Regex, input: []const u8, start_pos: usize) ?Match {
+        const alloc = std.heap.page_allocator;
+        var states = States.init(alloc, self.insts.len) catch return null;
+        defer states.deinit(alloc);
+        return self.findWithStates(input, start_pos, &states);
+    }
+
+    fn findWithStates(self: *const Regex, input: []const u8, start_pos: usize, states: *States) ?Match {
+        var s = start_pos;
         while (s <= input.len) : (s += 1) {
-            if (self.matchFrom(input, s)) |end_pos| {
-                return .{ .start = s, .end = end_pos };
-            }
-            if (s == input.len) break;
+            if (self.matchFrom(input, s, states)) |end| return .{ .start = s, .end = end };
         }
         return null;
     }
@@ -106,9 +107,11 @@ pub const Regex = struct {
         var out = std.ArrayList(u8).empty;
         errdefer out.deinit(alloc);
 
+        var states = try States.init(alloc, self.insts.len);
+        defer states.deinit(alloc);
         var i: usize = 0;
         while (i <= input.len) {
-            const m = self.findFirst(input, i) orelse {
+            const m = self.findWithStates(input, i, &states) orelse {
                 try out.appendSlice(alloc, input[i..]);
                 break;
             };
@@ -132,93 +135,73 @@ pub const Regex = struct {
         return out.toOwnedSlice(alloc);
     }
 
-    /// 从 start_pos 开始尝试匹配，成功返回匹配结束位置，否则返回 null。
-    fn matchFrom(self: *const Regex, input: []const u8, start_pos: usize) ?usize {
-        var cur = std.ArrayList(usize).empty;
-        var next = std.ArrayList(usize).empty;
-        defer cur.deinit(std.heap.page_allocator);
-        defer next.deinit(std.heap.page_allocator);
-
-        // visited 用于 epsilon-closure 去重
-        var visited = std.AutoHashMap(usize, void).init(std.heap.page_allocator);
-        defer visited.deinit();
-
-        cur.clearRetainingCapacity();
-        visited.clearRetainingCapacity();
-        addState(self, &cur, &visited, self.start_pc, input, start_pos, start_pos);
-
-        if (containsMatch(self, cur.items)) return start_pos;
-
-        var pos: usize = start_pos;
-        while (pos < input.len) : (pos += 1) {
-            next.clearRetainingCapacity();
-            visited.clearRetainingCapacity();
-
-            const ch = input[pos];
-            for (cur.items) |pc| {
+    /// Split 的先后顺序决定匹配优先级。遇到 Match 时，仅继续更高优先级的路径。
+    fn matchFrom(self: *const Regex, input: []const u8, start: usize, states: *States) ?usize {
+        states.current.clearRetainingCapacity();
+        @memset(states.visited, false);
+        self.addState(&states.current, states.visited, self.start_pc, start, input.len);
+        var best: ?usize = null;
+        var pos = start;
+        while (states.current.items.len != 0) : (pos += 1) {
+            states.next.clearRetainingCapacity();
+            @memset(states.visited, false);
+            for (states.current.items) |pc| {
                 const inst = self.insts[pc];
-                switch (inst.tag) {
-                    .Char => if (ch == inst.c) addState(self, &next, &visited, inst.out, input, start_pos, pos + 1),
-                    .Any => addState(self, &next, &visited, inst.out, input, start_pos, pos + 1),
-                    .Class => if (self.classes[inst.class_id].contains(ch)) addState(self, &next, &visited, inst.out, input, start_pos, pos + 1),
-                    else => {},
+                if (inst.tag == .Match) {
+                    best = pos;
+                    break;
                 }
+                if (pos == input.len) continue;
+                const matches = switch (inst.tag) {
+                    .Char => input[pos] == inst.c,
+                    .Any => true,
+                    .Class => self.classes[inst.class_id].contains(input[pos]),
+                    else => unreachable,
+                };
+                if (matches) self.addState(&states.next, states.visited, inst.out, pos + 1, input.len);
             }
-
-            if (containsMatch(self, next.items)) return pos + 1;
-
-            cur.clearRetainingCapacity();
-            cur.appendSlice(std.heap.page_allocator, next.items) catch return null;
+            std.mem.swap(std.ArrayList(usize), &states.current, &states.next);
         }
+        return best;
+    }
 
-        // 处理结尾 $ / epsilon 匹配
-        visited.clearRetainingCapacity();
-        next.clearRetainingCapacity();
-        for (cur.items) |pc| {
-            addState(self, &next, &visited, pc, input, start_pos, input.len);
+    fn addState(self: *const Regex, list: *std.ArrayList(usize), visited: []bool, pc: usize, pos: usize, len: usize) void {
+        if (visited[pc]) return;
+        visited[pc] = true;
+        const inst = self.insts[pc];
+        switch (inst.tag) {
+            .Split => {
+                self.addState(list, visited, inst.out, pos, len);
+                self.addState(list, visited, inst.out1, pos, len);
+            },
+            .Jmp => self.addState(list, visited, inst.out, pos, len),
+            .AssertStart => if (pos == 0) self.addState(list, visited, inst.out, pos, len),
+            .AssertEnd => if (pos == len) self.addState(list, visited, inst.out, pos, len),
+            else => list.appendAssumeCapacity(pc),
         }
-        if (containsMatch(self, next.items)) return input.len;
-
-        return null;
     }
 };
 
-/// 当前状态集合中是否包含 Match 指令（表示已匹配成功）。
-fn containsMatch(self: *const Regex, pcs: []const usize) bool {
-    for (pcs) |pc| {
-        if (self.insts[pc].tag == .Match) return true;
-    }
-    return false;
-}
+/// 每条指令在一轮只入队一次，两个状态列表可在整次全局替换中复用。
+const States = struct {
+    current: std.ArrayList(usize),
+    next: std.ArrayList(usize),
+    visited: []bool,
 
-/// 将一个 pc 加入状态集合，并展开 epsilon-closure（Split/Jmp/Assert）。
-fn addState(
-    self: *const Regex,
-    list: *std.ArrayList(usize),
-    visited: *std.AutoHashMap(usize, void),
-    pc: usize,
-    input: []const u8,
-    start_pos: usize,
-    pos: usize,
-) void {
-    // epsilon closure
-    if (visited.contains(pc)) return;
-    visited.put(pc, {}) catch return;
-
-    const inst = self.insts[pc];
-    switch (inst.tag) {
-        .Split => {
-            addState(self, list, visited, inst.out, input, start_pos, pos);
-            addState(self, list, visited, inst.out1, input, start_pos, pos);
-        },
-        .Jmp => addState(self, list, visited, inst.out, input, start_pos, pos),
-        .AssertStart => if (pos == 0) addState(self, list, visited, inst.out, input, start_pos, pos),
-        .AssertEnd => if (pos == input.len) addState(self, list, visited, inst.out, input, start_pos, pos),
-        else => {
-            list.append(std.heap.page_allocator, pc) catch {};
-        },
+    fn init(alloc: std.mem.Allocator, n: usize) !States {
+        var current = try std.ArrayList(usize).initCapacity(alloc, n);
+        errdefer current.deinit(alloc);
+        var next = try std.ArrayList(usize).initCapacity(alloc, n);
+        errdefer next.deinit(alloc);
+        return .{ .current = current, .next = next, .visited = try alloc.alloc(bool, n) };
     }
-}
+
+    fn deinit(self: *States, alloc: std.mem.Allocator) void {
+        self.current.deinit(alloc);
+        self.next.deinit(alloc);
+        alloc.free(self.visited);
+    }
+};
 
 // ---------------- Parser / AST ----------------
 
@@ -334,6 +317,7 @@ const Parser = struct {
         if (parts.items.len == 1) return parts.items[0];
 
         const owned = try parts.toOwnedSlice(self.alloc);
+        errdefer self.alloc.free(owned);
         return self.node(.{ .Concat = owned });
     }
 
@@ -395,7 +379,6 @@ const Parser = struct {
         errdefer ranges.deinit(self.alloc);
 
         var first = true;
-        var prev: ?u8 = null;
 
         while (true) {
             const c = self.eat() orelse return Error.InvalidRegex;
@@ -408,7 +391,7 @@ const Parser = struct {
                 ch = parseEscape(e);
             }
 
-            if (self.peek() == '-' and prev == null) {
+            if (self.peek() == '-' and self.i + 1 < self.s.len and self.s[self.i + 1] != ']') {
                 // 范围：a-z
                 _ = self.eat();
                 const c2raw = self.eat() orelse return Error.InvalidRegex;
@@ -424,12 +407,12 @@ const Parser = struct {
             }
 
             try ranges.append(self.alloc, .{ .lo = ch, .hi = ch });
-            prev = ch;
         }
 
+        try self.classes.ensureUnusedCapacity(self.alloc, 1);
         const owned = try ranges.toOwnedSlice(self.alloc);
         const cls = Class{ .negated = negated, .ranges = owned };
-        try self.classes.append(self.alloc, cls);
+        self.classes.appendAssumeCapacity(cls);
         const cls_id = self.classes.items.len - 1;
 
         return self.node(.{ .Class = cls_id });
@@ -450,183 +433,77 @@ fn parseEscape(c: u8) u8 {
 
 const Compiler = struct {
     alloc: std.mem.Allocator,
-    insts: std.ArrayList(Inst),
-    classes: std.ArrayList(Class),
+    insts: std.ArrayList(Inst) = .empty,
 
-    /// 创建编译器（持有 inst/class/patch 等临时结构）。
-    fn init(alloc: std.mem.Allocator) Compiler {
-        return .{
-            .alloc = alloc,
-            .insts = std.ArrayList(Inst).empty,
-            .classes = std.ArrayList(Class).empty,
-        };
-    }
-
-    /// 释放编译器持有的临时结构。
-    fn deinit(self: *Compiler) void {
-        for (self.classes.items) |*c| c.deinit(self.alloc);
-        self.classes.deinit(self.alloc);
-        self.insts.deinit(self.alloc);
-    }
-
-    /// 追加一条指令，返回其 pc。
-    fn emit(self: *Compiler, inst: Inst) usize {
-        self.insts.append(self.alloc, inst) catch {};
+    fn emit(self: *Compiler, inst: Inst) !usize {
+        try self.insts.append(self.alloc, inst);
         return self.insts.items.len - 1;
     }
 
-    /// 创建一个 patch 列表（只有一个待回填字段）。
-    fn list1(self: *Compiler, pc: usize, field: PatchField) std.ArrayList(Patch) {
-        var l = std.ArrayList(Patch).empty;
-        l.append(self.alloc, .{ .pc = pc, .field = field }) catch {};
-        return l;
+    fn list1(self: *Compiler, pc: usize, field: PatchField) !std.ArrayList(Patch) {
+        var list = std.ArrayList(Patch).empty;
+        try list.append(self.alloc, .{ .pc = pc, .field = field });
+        return list;
     }
 
-    /// 将 patch 列表 b 追加到 a。
-    fn appendList(self: *Compiler, a: *std.ArrayList(Patch), b: *std.ArrayList(Patch)) void {
-        a.appendSlice(self.alloc, b.items) catch {};
-    }
-
-    /// 回填 patch 列表中的 out/out1 到 target。
-    fn patch(self: *Compiler, list: *std.ArrayList(Patch), target: usize) void {
-        for (list.items) |p| {
+    fn patch(self: *Compiler, list: []const Patch, target: usize) void {
+        for (list) |p| {
             switch (p.field) {
                 .out => self.insts.items[p.pc].out = target,
                 .out1 => self.insts.items[p.pc].out1 = target,
             }
         }
-        list.clearRetainingCapacity();
     }
 
-    /// 复制一个字符类（避免共享底层 ranges）。
-    fn cloneClass(self: *Compiler, from: Class) !usize {
-        const ranges = try self.alloc.alloc(Range, from.ranges.len);
-        @memcpy(ranges, from.ranges);
-        try self.classes.append(self.alloc, .{ .negated = from.negated, .ranges = ranges });
-        return self.classes.items.len - 1;
-    }
-
-    /// 编译根节点，返回最终片段（start + out patch 列表）。
-    fn compile(self: *Compiler, root: usize) !Frag {
-        // root 是 Parser 的节点索引；这里的 compile 由外部保证传入的是 Parser 的 node id。
-        // 为了让 Regex.init 简单，这里重新解析时把 Parser 的 nodes/classes 复制进来：
-        // 但是我们目前在 Regex.init 里是直接用 Parser 得到的 AST id，这里拿不到 Parser。
-        // 解决：Regex.init 在调用 compile 前，会把 Parser 的 nodes/classes 复制进 Compiler。
-        _ = self;
-        _ = root;
-        return Error.InvalidRegex;
-    }
-
-    /// 从 Parser 的 AST 编译出 NFA 片段。
-    fn compileFrom(self: *Compiler, p: *Parser, root: usize) !Frag {
-        // 复制 class 表
-        for (p.classes.items) |cls| {
-            _ = try self.cloneClass(cls);
-        }
-        return self.compileNode(p, root);
-    }
-
-    /// 编译单个 AST 节点。
     fn compileNode(self: *Compiler, p: *Parser, id: usize) !Frag {
-        const n = p.nodes.items[id];
-        switch (n) {
-            .Empty => {
-                const j = self.emit(.{ .tag = .Jmp, .out = 0 });
-                return .{ .start = j, .out = self.list1(j, .out) };
-            },
-            .Char => |ch| {
-                const pc = self.emit(.{ .tag = .Char, .c = ch, .out = 0 });
-                return .{ .start = pc, .out = self.list1(pc, .out) };
-            },
-            .Any => {
-                const pc = self.emit(.{ .tag = .Any, .out = 0 });
-                return .{ .start = pc, .out = self.list1(pc, .out) };
-            },
-            .Class => |cls_id| {
-                const pc = self.emit(.{ .tag = .Class, .class_id = cls_id, .out = 0 });
-                return .{ .start = pc, .out = self.list1(pc, .out) };
-            },
-            .AssertStart => {
-                const pc = self.emit(.{ .tag = .AssertStart, .out = 0 });
-                return .{ .start = pc, .out = self.list1(pc, .out) };
-            },
-            .AssertEnd => {
-                const pc = self.emit(.{ .tag = .AssertEnd, .out = 0 });
-                return .{ .start = pc, .out = self.list1(pc, .out) };
-            },
+        const inst: Inst = switch (p.nodes.items[id]) {
+            .Empty => .{ .tag = .Jmp },
+            .Char => |ch| .{ .tag = .Char, .c = ch },
+            .Any => .{ .tag = .Any },
+            .Class => |cls| .{ .tag = .Class, .class_id = cls },
+            .AssertStart => .{ .tag = .AssertStart },
+            .AssertEnd => .{ .tag = .AssertEnd },
             .Concat => |ids| {
-                const first = try self.compileNode(p, ids[0]);
-                var out_list = first.out;
+                var frag = try self.compileNode(p, ids[0]);
+                errdefer frag.out.deinit(self.alloc);
                 for (ids[1..]) |sub_id| {
                     const next = try self.compileNode(p, sub_id);
-                    self.patch(&out_list, next.start);
-                    out_list.deinit(self.alloc);
-                    out_list = next.out;
+                    self.patch(frag.out.items, next.start);
+                    frag.out.deinit(self.alloc);
+                    frag.out = next.out;
                 }
-                return .{ .start = first.start, .out = out_list };
+                return frag;
             },
             .Alt => |ab| {
                 var a = try self.compileNode(p, ab.a);
+                errdefer a.out.deinit(self.alloc);
                 var b = try self.compileNode(p, ab.b);
-
-                const split = self.emit(.{ .tag = .Split, .out = a.start, .out1 = b.start });
-
-                var out = std.ArrayList(Patch).empty;
-                try out.appendSlice(self.alloc, a.out.items);
-                try out.appendSlice(self.alloc, b.out.items);
-                a.out.deinit(self.alloc);
-                b.out.deinit(self.alloc);
-
-                return .{ .start = split, .out = out };
+                defer b.out.deinit(self.alloc);
+                const split = try self.emit(.{ .tag = .Split, .out = a.start, .out1 = b.start });
+                try a.out.appendSlice(self.alloc, b.out.items);
+                return .{ .start = split, .out = a.out };
             },
             .Repeat => |r| {
                 var sub = try self.compileNode(p, r.sub);
-
-                switch (r.kind) {
-                    .star => {
-                        const split = if (r.greedy)
-                            self.emit(.{ .tag = .Split, .out = sub.start, .out1 = 0 })
-                        else
-                            self.emit(.{ .tag = .Split, .out = 0, .out1 = sub.start });
-
-                        self.patch(&sub.out, split);
-                        sub.out.deinit(self.alloc);
-
-                        const out = self.list1(split, if (r.greedy) .out1 else .out);
-                        return .{ .start = split, .out = out };
-                    },
-                    .plus => {
-                        const split = if (r.greedy)
-                            self.emit(.{ .tag = .Split, .out = sub.start, .out1 = 0 })
-                        else
-                            self.emit(.{ .tag = .Split, .out = 0, .out1 = sub.start });
-
-                        self.patch(&sub.out, split);
-                        sub.out.deinit(self.alloc);
-
-                        const out = self.list1(split, if (r.greedy) .out1 else .out);
-                        return .{ .start = sub.start, .out = out };
-                    },
-                    .qmark => {
-                        const split = if (r.greedy)
-                            self.emit(.{ .tag = .Split, .out = sub.start, .out1 = 0 })
-                        else
-                            self.emit(.{ .tag = .Split, .out = 0, .out1 = sub.start });
-
-                        var out = std.ArrayList(Patch).empty;
-                        try out.appendSlice(self.alloc, sub.out.items);
-                        try out.append(self.alloc, .{ .pc = split, .field = if (r.greedy) .out1 else .out });
-                        sub.out.deinit(self.alloc);
-
-                        return .{ .start = split, .out = out };
-                    },
+                errdefer sub.out.deinit(self.alloc);
+                const split = try self.emit(if (r.greedy)
+                    .{ .tag = .Split, .out = sub.start }
+                else
+                    .{ .tag = .Split, .out1 = sub.start });
+                if (r.kind != .qmark) {
+                    self.patch(sub.out.items, split);
+                    sub.out.clearRetainingCapacity();
                 }
+                try sub.out.append(self.alloc, .{ .pc = split, .field = if (r.greedy) .out1 else .out });
+                return .{ .start = if (r.kind == .plus) sub.start else split, .out = sub.out };
             },
-        }
+        };
+        const pc = try self.emit(inst);
+        return .{ .start = pc, .out = try self.list1(pc, .out) };
     }
 };
 
-/// 编译正则表达式（便捷入口）。
+/// 解析器中的字符类直接转交给 Regex，失败时仍由解析器释放。
 pub fn compile(alloc: std.mem.Allocator, pattern: []const u8) !Regex {
     var p = Parser.init(alloc, pattern);
     defer p.deinit();
@@ -634,18 +511,48 @@ pub fn compile(alloc: std.mem.Allocator, pattern: []const u8) !Regex {
     const root = try p.parseExpr();
     if (!p.atEnd()) return Error.InvalidRegex;
 
-    var c = Compiler.init(alloc);
-    errdefer c.deinit();
-
-    var frag = try c.compileFrom(&p, root);
+    var c = Compiler{ .alloc = alloc };
+    defer c.insts.deinit(alloc);
+    var frag = try c.compileNode(&p, root);
     defer frag.out.deinit(alloc);
 
-    const m = c.emit(.{ .tag = .Match });
-    c.patch(&frag.out, m);
-
+    const m = try c.emit(.{ .tag = .Match });
+    c.patch(frag.out.items, m);
+    const insts = try c.insts.toOwnedSlice(alloc);
+    errdefer alloc.free(insts);
     return .{
-        .insts = try c.insts.toOwnedSlice(alloc),
-        .classes = try c.classes.toOwnedSlice(alloc),
+        .insts = insts,
+        .classes = try p.classes.toOwnedSlice(alloc),
         .start_pc = frag.start,
     };
+}
+
+test "greedy and lazy quantifiers and empty matches" {
+    const alloc = std.testing.allocator;
+    const cases = [_][3][]const u8{
+        .{ "\\[.*\\]", "[A] Show [B]", "_" },
+        .{ "\\[.*?\\]", "[A] Show [B]", "_ Show _" },
+        .{ "[_a-z0-9-]+", "A_1-z19B", "A_B" },
+        .{ "^|$", "Show", "_Show_" },
+        .{ "(a?)*b", "aaab", "_" },
+    };
+    for (cases) |case| {
+        var re = try Regex.init(alloc, case[0]);
+        defer re.deinit(alloc);
+        const result = try re.replaceAll(alloc, case[1], "_");
+        defer alloc.free(result);
+        try std.testing.expectEqualStrings(case[2], result);
+    }
+}
+
+fn testRegexAlloc(alloc: std.mem.Allocator) !void {
+    var re = try Regex.init(alloc, "([ab]+|c.)?X.*$");
+    defer re.deinit(alloc);
+    const result = try re.replaceAll(alloc, "Title abXtail", "");
+    defer alloc.free(result);
+    try std.testing.expectEqualStrings("Title ", result);
+}
+
+test "regex allocations are released on every failure" {
+    try std.testing.checkAllAllocationFailures(std.testing.allocator, testRegexAlloc, .{});
 }

@@ -1,303 +1,249 @@
 const std = @import("std");
+const builtin = @import("builtin");
+const Dir = std.Io.Dir;
+const Allocator = std.mem.Allocator;
 
 const config = @import("../io/config.zig");
 const log = @import("../io/log.zig");
 const api = @import("../services/api.zig");
 const cache = @import("../io/cache.zig");
 const scan = @import("../io/scan.zig");
-const link_ops = @import("../io/link.zig");
-const rename_ops = @import("../io/rename.zig");
+const link = @import("../io/link.zig");
+const rename = @import("../io/rename.zig");
 const resolver = @import("resolver.zig");
 const util = @import("../io/util.zig");
-const builtin = @import("builtin");
 
-const WorkItem = scan.WorkItem;
-const videoExts = util.default_video_exts;
-const subtitleExts = util.default_subtitle_exts;
-
-pub fn run(alloc: std.mem.Allocator, cfg: config.AppConfig) !void {
+pub fn run(io: std.Io, alloc: Allocator, cfg: config.AppConfig) !void {
     api.llm.configure(.{
         .url = cfg.llm_url,
         .api_key = cfg.llm_api_key,
         .model = cfg.llm_model,
         .prompt_template = cfg.llm_prompt_template,
     });
+    defer api.llm.configure(.{});
     api.configureBangumi(.{ .user_agent = cfg.bangumi_user_agent });
+    defer api.configureBangumi(.{});
 
-    const checked_paths = try validateRuntimePaths(alloc, cfg);
-    defer {
-        alloc.free(checked_paths.base_abs);
-        alloc.free(checked_paths.anime_abs);
-    }
-
-    const cwd = std.fs.cwd();
-    _ = cwd.makePath(cfg.cache_dir) catch {};
-    _ = cwd.makePath(cfg.log_dir) catch {};
-
-    const cache_file = try cacheFilePath(alloc, cfg);
+    try validateRuntimePaths(io, alloc, cfg.base, cfg.anime);
+    const cache_file = try Dir.path.join(alloc, &.{ cfg.cache_dir, "cache.json" });
     defer alloc.free(cache_file);
-
-    log.print("[INFO] 正在加载缓存...\n", .{});
-    var cache_data = cache.loadCache(alloc, cache_file) catch blk: {
-        log.print("[WARN] 缓存不存在或加载失败，将创建新缓存\n", .{});
-        break :blk cache.CacheData.init(alloc);
+    var data = cache.loadCache(io, alloc, cache_file) catch |err| {
+        log.err("缓存读取失败，已保留原文件: {s} ({s})\n", .{ cache_file, @errorName(err) });
+        return err;
     };
-    defer cache_data.deinit(alloc);
+    defer data.deinit(alloc);
+    try syncCacheRoots(alloc, cfg, &data);
+    log.info("缓存加载完成 (WorkItems: {} 条, Seasons: {} 条)\n", .{ data.work_items.count(), data.seasons.count() });
 
-    try syncCacheRoots(alloc, cfg, &cache_data);
-    log.print("[INFO] 缓存加载完成 (WorkItems: {} 条, Seasons: {} 条)\n", .{ cache_data.work_items.count(), cache_data.seasons.count() });
-
-    log.print("[INFO] 正在扫描目录: {s}\n", .{cfg.base});
-    const top_folders = try scan.readTopFolders(alloc, cfg.base);
-    defer freeStringSlice(alloc, top_folders);
+    const top_folders = try scan.readTopFolders(io, alloc, cfg.base);
+    defer {
+        for (top_folders) |folder| alloc.free(folder);
+        alloc.free(top_folders);
+    }
     if (top_folders.len == 0) {
-        log.print("[ERROR] 目录下没有找到任何文件夹: {s}\n", .{cfg.base});
+        log.warn("目录下没有找到任何文件夹: {s}\n", .{cfg.base});
         return;
     }
-
-    const work_items = try scan.buildWorkItems(alloc, cfg.base, top_folders, cfg.filter_custom_rules);
-    defer freeWorkItems(alloc, work_items);
-    log.print("[INFO] 找到 {} 个处理单元（含季子目录拆分）\n", .{work_items.len});
-
-    var llm_name_map = resolver.LlmNameMap.init(alloc);
-    defer resolver.deinitLlmNameMap(alloc, &llm_name_map);
-    var resolve_summary = resolver.RunSummary{};
-
-    log.print("\n[INFO] 开始处理文件夹...\n", .{});
-    for (work_items, 0..) |wi, idx| {
-        log.print("\n[{}/{}] 处理: {s}\n", .{ idx + 1, work_items.len, wi.key });
-        try processOneWorkItem(alloc, cfg, wi, &cache_data, &llm_name_map, &resolve_summary);
-    }
-    resolve_summary.print();
-
-    try cache.saveCache(cache_file, &cache_data);
-    _ = cwd.makePath(cfg.anime) catch {};
-    for (work_items) |wi| {
-        try linkAndRenameForWorkItem(alloc, cfg, wi, &cache_data);
-    }
-}
-
-fn syncCacheRoots(alloc: std.mem.Allocator, cfg: config.AppConfig, cache_data: *cache.CacheData) !void {
-    if (cache_data.source_root.len > 0) alloc.free(cache_data.source_root);
-    if (cache_data.target_root.len > 0) alloc.free(cache_data.target_root);
-    cache_data.source_root = try alloc.dupe(u8, cfg.base);
-    cache_data.target_root = try alloc.dupe(u8, cfg.anime);
-}
-
-fn cacheFilePath(alloc: std.mem.Allocator, cfg: config.AppConfig) ![]u8 {
-    return try std.fs.path.join(alloc, &[_][]const u8{ cfg.cache_dir, "cache.json" });
-}
-
-fn freeStringSlice(alloc: std.mem.Allocator, items: []const []const u8) void {
-    for (items) |s| alloc.free(s);
-    alloc.free(items);
-}
-
-fn freeWorkItems(alloc: std.mem.Allocator, work_items: []WorkItem) void {
-    for (work_items) |wi| {
-        alloc.free(wi.key);
-        alloc.free(wi.input_rel);
-        alloc.free(wi.output_rel);
-        alloc.free(wi.search_term);
-        if (wi.series_hint) |h| alloc.free(h);
-    }
-    alloc.free(work_items);
-}
-
-fn loadEpisodeList(
-    alloc: std.mem.Allocator,
-    cfg: config.AppConfig,
-    cache_data: *cache.CacheData,
-    season_id: i32,
-    used_cached_eps: *bool,
-) !std.ArrayList(api.Episode) {
-    var episode_list = std.ArrayList(api.Episode).empty;
-    errdefer api.deinitEpisodeList(alloc, &episode_list);
-
-    var season_id_buf: [32]u8 = undefined;
-    const season_id_str = try std.fmt.bufPrint(&season_id_buf, "{d}", .{season_id});
-
-    const prefer_refresh = cache_data.version < 2;
-
-    const eps_opt = api.getEpisodes(alloc, season_id, cfg.use_cn) catch |err| blk_api: {
-        if (!prefer_refresh) return err;
-        log.print("  [WARN] Bangumi episodes 刷新失败，将回退缓存: {s}\n", .{@errorName(err)});
-        break :blk_api null;
-    };
-    if (eps_opt) |eps| {
-        episode_list = eps;
-        return episode_list;
+    const items = try scan.buildWorkItems(io, alloc, cfg.base, top_folders, cfg.filter_custom_rules);
+    defer {
+        for (items) |wi| wi.deinit(alloc);
+        alloc.free(items);
     }
 
-    if (cache_data.seasons.get(season_id_str)) |cached| {
-        if (cached.episodes.count() > 0) {
-            var it = cached.episodes.iterator();
-            while (it.next()) |ep_entry| {
-                const epv = ep_entry.value_ptr.*;
-                try episode_list.append(alloc, .{ .sort = epv.bangumi_sort, .name = try alloc.dupe(u8, epv.bangumi_name) });
-            }
-            std.sort.block(api.Episode, episode_list.items, {}, struct {
-                fn less(_: void, a: api.Episode, b: api.Episode) bool {
-                    return a.sort < b.sort;
-                }
-            }.less);
-            used_cached_eps.* = true;
-            return episode_list;
+    try Dir.cwd().createDirPath(io, cfg.anime);
+    var llm_names = resolver.LlmNameMap.init(alloc);
+    defer resolver.deinitLlmNameMap(alloc, &llm_names);
+    var resolved: resolver.RunSummary = .{};
+    var output: link.Summary = .{};
+    for (items, 0..) |wi, idx| {
+        log.print("\n[{}/{}] 处理: {s}\n", .{ idx + 1, items.len, wi.key });
+        var result = try resolver.resolveSeasonForWorkItem(io, alloc, cfg, wi, &data, &llm_names);
+        defer result.deinit(alloc);
+        resolved.record(result);
+        try processOneWorkItem(io, alloc, cfg, wi, result.season, &data, &output);
+    }
+
+    try cache.saveCache(io, cache_file, &data);
+    resolved.print();
+    log.print("[SUMMARY] 新建硬链接={}，复制={}，保留已有文件={}\n", .{ output.linked, output.copied, output.existing });
+}
+
+fn syncCacheRoots(alloc: Allocator, cfg: config.AppConfig, data: *cache.CacheData) !void {
+    const source = try alloc.dupe(u8, cfg.base);
+    errdefer alloc.free(source);
+    const target = try alloc.dupe(u8, cfg.anime);
+    alloc.free(data.source_root);
+    alloc.free(data.target_root);
+    data.source_root = source;
+    data.target_root = target;
+}
+
+/// 新旧版本缓存都可在网络失败时兜底。只复用元数据，文件映射由当次扫描重新生成。
+fn cachedEpisodes(alloc: Allocator, season: cache.CachedSeasonInfo) !api.EpisodeList {
+    var list = try api.EpisodeList.initCapacity(alloc, season.episodes.count());
+    errdefer api.deinitEpisodeList(alloc, &list);
+    var it = season.episodes.valueIterator();
+    while (it.next()) |ep| {
+        list.appendAssumeCapacity(.{ .sort = ep.bangumi_sort, .name = try alloc.dupe(u8, ep.bangumi_name) });
+    }
+    std.sort.block(api.Episode, list.items, {}, struct {
+        fn less(_: void, a: api.Episode, b: api.Episode) bool {
+            return a.sort < b.sort;
+        }
+    }.less);
+    return list;
+}
+
+/// 一小时内且本地文件都已匹配时，重复运行无需逐季访问 Bangumi。
+/// 添加视频/字幕、切换语言或时间戳异常时立即刷新。离线回退不延长有效期。
+fn reusable(alloc: Allocator, cached: cache.CachedSeasonInfo, files: []const scan.LocalFileInfo, use_cn: bool, now: i64) !bool {
+    const timestamp = cached.fetched_at orelse return false;
+    if (cached.use_cn != use_cn or timestamp > now or now -| timestamp >= 3600) return false;
+    var names = try rename.buildNames(alloc, cached);
+    defer names.deinit();
+    if (names.count() != files.len) return false;
+    for (files) |file| if (!names.contains(file.rel_path)) return false;
+    return true;
+}
+
+const EpisodeResult = struct {
+    list: api.EpisodeList,
+    fetched_at: ?i64,
+};
+
+fn loadEpisodeList(io: std.Io, alloc: Allocator, use_cn: bool, id: i32, cached: ?cache.CachedSeasonInfo, files: []const scan.LocalFileInfo, comptime fetch: anytype) !?EpisodeResult {
+    const now = std.Io.Timestamp.now(io, .real).toSeconds();
+    if (cached) |season| {
+        if (try reusable(alloc, season, files, use_cn, now)) {
+            log.info("本地文件未变，复用近期剧集信息 (ID={d})\n", .{id});
+            return .{ .list = try cachedEpisodes(alloc, season), .fetched_at = season.fetched_at };
         }
     }
-
-    log.print("Failed episodes {d}\n", .{season_id});
-    return error.EpisodesNotFound;
+    const fresh = fetch(io, alloc, id, use_cn) catch |err| blk: {
+        if (err == error.OutOfMemory) return error.OutOfMemory;
+        log.warn("Bangumi 剧集查询失败 (ID={d}): {s}\n", .{ id, @errorName(err) });
+        break :blk null;
+    };
+    if (fresh) |list| return .{ .list = list, .fetched_at = now };
+    if (cached) |season| {
+        if (season.episodes.count() > 0) {
+            log.info("使用缓存中的剧集信息 (ID={d})\n", .{id});
+            return .{ .list = try cachedEpisodes(alloc, season), .fetched_at = null };
+        }
+    }
+    log.warn("无可用剧集信息 (ID={d})，保留原文件名\n", .{id});
+    return null;
 }
 
 fn processOneWorkItem(
-    alloc: std.mem.Allocator,
+    io: std.Io,
+    alloc: Allocator,
     cfg: config.AppConfig,
-    wi: WorkItem,
-    cache_data: *cache.CacheData,
-    llm_name_map: *resolver.LlmNameMap,
-    resolve_summary: *resolver.RunSummary,
+    wi: scan.WorkItem,
+    resolved: ?api.Season,
+    data: *cache.CacheData,
+    summary: *link.Summary,
 ) !void {
-    var used_cached_eps: bool = false;
-
-    var resolve_result = try resolver.resolveSeasonForWorkItem(alloc, cfg, wi, cache_data, llm_name_map);
-    defer resolve_result.deinit(alloc);
-    resolve_summary.record(resolve_result);
-
-    if (resolve_result.season == null) return;
-    const season = resolve_result.season.?;
-
-    var episode_list = try loadEpisodeList(alloc, cfg, cache_data, season.id, &used_cached_eps);
-    defer api.deinitEpisodeList(alloc, &episode_list);
-
-    var local_files = try scan.scanLocalFiles(
-        alloc,
-        cfg.base,
-        wi.input_rel,
-        wi.season_filter,
-        wi.treat_unmarked_as_s1,
-        wi.series_hint,
-    );
+    var files = try scan.scanLocalFiles(io, alloc, cfg.base, wi.input_rel, wi.season_filter, wi.treat_unmarked_as_s1, wi.series_hint);
     defer {
-        for (local_files.items) |f| f.deinit(alloc);
-        local_files.deinit(alloc);
+        for (files.items) |f| f.deinit(alloc);
+        files.deinit(alloc);
     }
+    const season = resolved orelse return link.writeFiles(io, alloc, cfg.anime, wi.output_rel, files.items, null, summary);
+    const folder = try util.sanitizeFilename(alloc, season.name);
+    defer alloc.free(folder);
 
-    if (used_cached_eps and episode_list.items.len <= 1 and local_files.items.len > 1) {
-        const eps_opt = api.getEpisodes(alloc, season.id, cfg.use_cn) catch |err| blk: {
-            log.print("  [WARN] 刷新 Bangumi episodes 失败: {s}\n", .{@errorName(err)});
+    // 同一份扫描结果按用途分组；特典目录中的 OP/ED/PV 只原名链接，不能占正片集号。
+    var regular: std.ArrayList(scan.LocalFileInfo) = .empty;
+    defer regular.deinit(alloc);
+    var extras: std.ArrayList(scan.LocalFileInfo) = .empty;
+    defer extras.deinit(alloc);
+    const main_files = if (cfg.special_folders.len == 0) files.items else blk: {
+        for (files.items) |file| {
+            if (inSpecialFolder(file.rel_path, cfg.special_folders)) {
+                try extras.append(alloc, file);
+            } else try regular.append(alloc, file);
+        }
+        break :blk regular.items;
+    };
+
+    if (main_files.len > 0) {
+        var buf: [32]u8 = undefined;
+        const id = try std.fmt.bufPrint(&buf, "{d}", .{season.id});
+        var info: ?cache.CachedSeasonInfo = null;
+        if (try loadEpisodeList(io, alloc, cfg.use_cn, season.id, data.seasons.get(id), main_files, api.getEpisodes)) |eps| {
+            var episodes = eps.list;
+            defer api.deinitEpisodeList(alloc, &episodes);
+            try cache.updateCache(alloc, &data.seasons, season, episodes, main_files, &util.default_video_exts, &util.default_subtitle_exts);
+            const updated = data.seasons.getPtr(id).?;
+            updated.fetched_at = eps.fetched_at;
+            updated.use_cn = if (eps.fetched_at != null) cfg.use_cn else null;
+            info = updated.*;
+        }
+        // 先输出本条结果，避免下一条同 Bangumi ID 的映射覆盖本条。
+        try link.writeFiles(io, alloc, cfg.anime, folder, main_files, info, summary);
+    }
+    if (extras.items.len > 0) try writeSpecials(io, alloc, cfg, season.id, folder, extras.items, summary);
+}
+
+fn inSpecialFolder(rel: []const u8, folders: []const []const u8) bool {
+    const end = std.mem.findScalar(u8, rel, Dir.path.sep) orelse return false;
+    for (folders) |name| if (pathEquals(rel[0..end], name)) return true;
+    return false;
+}
+
+fn writeSpecials(io: std.Io, alloc: Allocator, cfg: config.AppConfig, id: i32, folder: []const u8, files: []scan.LocalFileInfo, summary: *link.Summary) !void {
+    var candidates: std.ArrayList(scan.LocalFileInfo) = .empty;
+    defer candidates.deinit(alloc);
+    for (files) |file| {
+        if (scan.isLikelySpecialEpisodeName(file.name_only)) try candidates.append(alloc, file);
+    }
+    var info: ?cache.CachedSeasonInfo = null;
+    defer if (info) |*value| value.deinit(alloc);
+    if (candidates.items.len != 0) {
+        const result = api.getEpisodesByType(io, alloc, id, cfg.use_cn, 1) catch |err| blk: {
+            if (err == error.OutOfMemory) return error.OutOfMemory;
+            log.warn("特典信息获取失败，保留原文件名: {s}\n", .{@errorName(err)});
             break :blk null;
         };
-        if (eps_opt) |fresh| {
-            api.deinitEpisodeList(alloc, &episode_list);
-            episode_list = fresh;
-            used_cached_eps = false;
+        if (result) |eps| {
+            var episodes = eps;
+            defer api.deinitEpisodeList(alloc, &episodes);
+            info = try cache.buildTempSeasonInfoForRename(alloc, id, folder, episodes, candidates.items, &util.default_video_exts, &util.default_subtitle_exts, "SP");
         }
     }
-
-    try cache.updateCache(alloc, &cache_data.seasons, season, episode_list, local_files.items, videoExts[0..], subtitleExts[0..]);
+    try link.writeFiles(io, alloc, cfg.anime, folder, files, info, summary);
 }
 
-fn linkAndRenameForWorkItem(
-    alloc: std.mem.Allocator,
-    cfg: config.AppConfig,
-    wi: WorkItem,
-    cache_data: *cache.CacheData,
-) !void {
-    const source_dir = try std.fs.path.join(alloc, &[_][]const u8{ cfg.base, wi.input_rel });
-    defer alloc.free(source_dir);
-    const target_dir = try std.fs.path.join(alloc, &[_][]const u8{ cfg.anime, wi.output_rel });
-    defer alloc.free(target_dir);
-
-    std.fs.cwd().deleteTree(target_dir) catch |e| {
-        log.print("  [WARN] 清理旧输出目录失败: {s} ({s})\n", .{ target_dir, @errorName(e) });
-    };
-
-    link_ops.createDirectoryHardLinkFiltered(alloc, source_dir, target_dir, wi.season_filter, wi.treat_unmarked_as_s1, wi.series_hint) catch |e| {
-        log.print("link error {s}: {s}\n", .{ wi.key, @errorName(e) });
-        return;
-    };
-
-    const wi_entry = cache_data.work_items.get(wi.key) orelse return;
-    var id_buf: [32]u8 = undefined;
-    const id_str = try std.fmt.bufPrint(&id_buf, "{d}", .{wi_entry.bangumi_season_id});
-    const info = cache_data.seasons.get(id_str) orelse return;
-
-    rename_ops.renameFilesBasedOnCache(alloc, target_dir, info) catch |err| {
-        log.print("  [WARN] 重命名文件失败: {}\n", .{err});
-    };
-
-    const desired_name = try util.sanitizeFilename(alloc, info.bangumi_season_name);
-    defer alloc.free(desired_name);
-
-    const original_name = std.fs.path.basename(wi.output_rel);
-    var final_target_dir: []const u8 = target_dir;
-    var final_target_dir_owned: ?[]u8 = null;
-    defer if (final_target_dir_owned) |p| alloc.free(p);
-    if (!std.mem.eql(u8, original_name, desired_name)) {
-        const new_path = try std.fs.path.join(alloc, &[_][]const u8{ cfg.anime, desired_name });
-        final_target_dir_owned = new_path;
-        final_target_dir = new_path;
-
-        std.fs.cwd().rename(target_dir, new_path) catch {
-            std.fs.cwd().deleteTree(new_path) catch |e| {
-                log.print("  [WARN] 删除已存在目标目录失败: {s} ({s})\n", .{ new_path, @errorName(e) });
-            };
-            std.fs.cwd().rename(target_dir, new_path) catch {
-                link_ops.mergeDirectoryOverwrite(std.fs.cwd(), alloc, target_dir, new_path) catch {};
-            };
-        };
-    }
-
-    if (cfg.special_folders.len > 0) {
-        handleSpecialFolders(alloc, cfg, wi, source_dir, final_target_dir, wi_entry.bangumi_season_id) catch |e| {
-            log.print("  [WARN] 处理特典目录失败: {s}\n", .{@errorName(e)});
-        };
-    }
-
-    if (std.fs.path.dirname(wi.output_rel)) |parent_rel| {
-        if (parent_rel.len > 0) {
-            const parent_abs = std.fs.path.join(alloc, &[_][]const u8{ cfg.anime, parent_rel }) catch null;
-            if (parent_abs) |p| {
-                defer alloc.free(p);
-                std.fs.cwd().deleteDir(p) catch {};
-            }
-        }
-    }
-}
-
-const CheckedPaths = struct {
-    base_abs: []const u8,
-    anime_abs: []const u8,
-};
-
-fn validateRuntimePaths(alloc: std.mem.Allocator, cfg: config.AppConfig) !CheckedPaths {
-    const base_abs = try resolveAbsolutePath(alloc, cfg.base, true);
-    errdefer alloc.free(base_abs);
-    const anime_abs = try resolveAbsolutePath(alloc, cfg.anime, false);
-    errdefer alloc.free(anime_abs);
-
-    if (pathEquals(base_abs, anime_abs) or isPathNested(base_abs, anime_abs) or isPathNested(anime_abs, base_abs)) {
-        log.print("[ERROR] 输入目录与输出目录不能相同，也不能互相嵌套\n", .{});
-        log.print("[ERROR] 输入: {s}\n", .{base_abs});
-        log.print("[ERROR] 输出: {s}\n", .{anime_abs});
+fn validateRuntimePaths(io: std.Io, alloc: Allocator, base: []const u8, anime: []const u8) !void {
+    const source = try Dir.cwd().realPathFileAlloc(io, base, alloc);
+    defer alloc.free(source);
+    const target = try resolveOutputPath(io, alloc, anime);
+    defer alloc.free(target);
+    if (pathEquals(source, target) or isPathNested(source, target) or isPathNested(target, source)) {
+        log.err("输入目录与输出目录不能相同，也不能互相嵌套: {s} / {s}\n", .{ source, target });
         return error.InvalidPathConfiguration;
     }
-
-    return .{ .base_abs = base_abs, .anime_abs = anime_abs };
 }
 
-fn resolveAbsolutePath(alloc: std.mem.Allocator, path: []const u8, must_exist: bool) ![]u8 {
-    const cwd = std.fs.cwd();
-    return cwd.realpathAlloc(alloc, path) catch |err| switch (err) {
-        error.FileNotFound => blk: {
-            if (must_exist) return err;
-            const cwd_path = try std.process.getCwdAlloc(alloc);
-            defer alloc.free(cwd_path);
-            break :blk try std.fs.path.resolve(alloc, &[_][]const u8{ cwd_path, path });
-        },
-        else => err,
-    };
+/// 尚不存在的输出目录也要解析已存在的上级目录（可能是符号链接）。
+fn resolveOutputPath(io: std.Io, alloc: Allocator, path: []const u8) ![]u8 {
+    const cwd = try std.process.currentPathAlloc(io, alloc);
+    defer alloc.free(cwd);
+    const absolute = try Dir.path.resolveAlloc(alloc, &.{ cwd, path });
+    defer alloc.free(absolute);
+    var parent: []const u8 = absolute;
+    while (true) {
+        const real = Dir.cwd().realPathFileAlloc(io, parent, alloc) catch |err| switch (err) {
+            error.FileNotFound => {
+                parent = Dir.path.dirname(parent) orelse return err;
+                continue;
+            },
+            else => return err,
+        };
+        defer alloc.free(real);
+        return Dir.path.join(alloc, &.{ real, absolute[parent.len..] });
+    }
 }
 
 fn pathEquals(a: []const u8, b: []const u8) bool {
@@ -305,89 +251,69 @@ fn pathEquals(a: []const u8, b: []const u8) bool {
     return std.mem.eql(u8, a, b);
 }
 
-fn pathStartsWith(haystack: []const u8, needle: []const u8) bool {
-    if (needle.len > haystack.len) return false;
-    if (builtin.os.tag == .windows) return std.ascii.eqlIgnoreCase(haystack[0..needle.len], needle);
-    return std.mem.eql(u8, haystack[0..needle.len], needle);
-}
-
-fn isPathSeparator(c: u8) bool {
-    return c == '/' or c == '\\';
-}
-
 fn isPathNested(parent: []const u8, child: []const u8) bool {
-    if (!pathStartsWith(child, parent)) return false;
-    if (child.len == parent.len) return false;
-    if (isPathSeparator(parent[parent.len - 1])) return true;
-    return isPathSeparator(child[parent.len]);
+    if (parent.len == 0 or child.len <= parent.len or !pathEquals(parent, child[0..parent.len])) return false;
+    return parent[parent.len - 1] == Dir.path.sep or child[parent.len] == Dir.path.sep;
 }
 
-fn handleSpecialFolders(
-    alloc: std.mem.Allocator,
-    cfg: config.AppConfig,
-    wi: WorkItem,
-    source_dir: []const u8,
-    target_anime_dir: []const u8,
-    season_id: i32,
-) !void {
-    if (!scan.anyNamedSubfolderExists(alloc, source_dir, cfg.special_folders)) return;
+test "input and output must be separate even before output exists" {
+    const t = std.testing;
+    const alloc = t.allocator;
+    var tmp = t.tmpDir(.{});
+    defer tmp.cleanup();
+    try tmp.dir.createDirPath(t.io, "input");
+    const root = try tmp.dir.realPathFileAlloc(t.io, ".", alloc);
+    defer alloc.free(root);
+    const base = try Dir.path.join(alloc, &.{ root, "input" });
+    defer alloc.free(base);
+    const nested = try Dir.path.join(alloc, &.{ base, "not-yet", "created" });
+    defer alloc.free(nested);
+    const sibling = try Dir.path.join(alloc, &.{ root, "input-2" });
+    defer alloc.free(sibling);
+    try t.expectError(error.InvalidPathConfiguration, validateRuntimePaths(t.io, alloc, base, base));
+    try t.expectError(error.InvalidPathConfiguration, validateRuntimePaths(t.io, alloc, base, nested));
+    try t.expectError(error.InvalidPathConfiguration, validateRuntimePaths(t.io, alloc, base, root));
+    try validateRuntimePaths(t.io, alloc, base, sibling);
+    try t.expectError(error.FileNotFound, tmp.dir.access(t.io, "input/not-yet", .{}));
+}
 
-    const eps_opt = api.getEpisodesByType(alloc, season_id, cfg.use_cn, 1) catch |err| {
-        log.print("  [WARN] Bangumi 特典 episodes 获取失败，跳过特典重命名: {s}\n", .{@errorName(err)});
-        return;
+test "network failure falls back to sorted episode metadata without borrowing cache strings" {
+    const t = std.testing;
+    const alloc = t.allocator;
+    const offline = struct {
+        fn fetch(_: std.Io, _: Allocator, _: i32, _: bool) anyerror!?api.EpisodeList {
+            return error.NetworkUnreachable;
+        }
     };
-    if (eps_opt == null) return;
-    var special_eps = eps_opt.?;
-    defer api.deinitEpisodeList(alloc, &special_eps);
-    if (special_eps.items.len == 0) return;
+    var eps = api.EpisodeList.empty;
+    defer eps.deinit(alloc);
+    try eps.append(alloc, .{ .sort = 2, .name = "two" });
+    try eps.append(alloc, .{ .sort = 1, .name = "one" });
+    var cached = try cache.buildTempSeasonInfoForRename(alloc, 99, "Show", eps, &.{}, &util.default_video_exts, &util.default_subtitle_exts, "E");
+    defer cached.deinit(alloc);
+    var list = (try loadEpisodeList(t.io, alloc, true, 99, cached, &.{}, offline.fetch)).?.list;
+    defer api.deinitEpisodeList(alloc, &list);
+    try t.expectEqualStrings("one", list.items[0].name);
+    try t.expectEqualStrings("two", list.items[1].name);
+    try t.expect((try loadEpisodeList(t.io, alloc, true, 99, null, &.{}, offline.fetch)) == null);
+}
 
-    for (cfg.special_folders) |folder_name| {
-        const src_special = try std.fs.path.join(alloc, &[_][]const u8{ source_dir, folder_name });
-        defer alloc.free(src_special);
-
-        if (std.fs.cwd().openDir(src_special, .{ .iterate = true }) catch null) |dir_val| {
-            var d = dir_val;
-            d.close();
-        } else {
-            continue;
-        }
-
-        const tgt_special = try std.fs.path.join(alloc, &[_][]const u8{ target_anime_dir, folder_name });
-        defer alloc.free(tgt_special);
-
-        std.fs.cwd().deleteTree(tgt_special) catch {};
-        link_ops.createDirectoryHardLink(alloc, src_special, tgt_special) catch |e| {
-            log.print("  [WARN] 特典硬链接失败({s}): {s}\n", .{ folder_name, @errorName(e) });
-            continue;
-        };
-
-        var sp_only = try scan.scanLikelySpecialEpisodeFilesInSubfolder(
-            alloc,
-            cfg.base,
-            wi.input_rel,
-            folder_name,
-            wi.series_hint,
-        );
-        defer {
-            for (sp_only.items) |f| f.deinit(alloc);
-            sp_only.deinit(alloc);
-        }
-        if (sp_only.items.len == 0) continue;
-
-        var temp = try cache.buildTempSeasonInfoForRename(
-            alloc,
-            season_id,
-            folder_name,
-            special_eps,
-            sp_only.items,
-            videoExts[0..],
-            subtitleExts[0..],
-            "SP",
-        );
-        defer temp.deinit(alloc);
-
-        rename_ops.renameFilesBasedOnCache(alloc, tgt_special, temp) catch |e| {
-            log.print("  [WARN] 特典重命名失败({s}): {s}\n", .{ folder_name, @errorName(e) });
-        };
-    }
+test "episode reuse requires identical files, language and a recent successful refresh" {
+    const t = std.testing;
+    const alloc = t.allocator;
+    var eps = api.EpisodeList.empty;
+    defer eps.deinit(alloc);
+    try eps.append(alloc, .{ .sort = 1, .name = "Pilot" });
+    var files = [_]scan.LocalFileInfo{.{ .rel_path = "E01.mkv", .name_only = "E01", .ext = ".mkv", .full_path = "E01.mkv" }};
+    var info = try cache.buildTempSeasonInfoForRename(alloc, 1, "Demo", eps, &files, &util.default_video_exts, &util.default_subtitle_exts, "E");
+    defer info.deinit(alloc);
+    try t.expect(!try reusable(alloc, info, &files, true, 100));
+    info.fetched_at = 100;
+    info.use_cn = true;
+    try t.expect(try reusable(alloc, info, &files, true, 150));
+    try t.expect(!try reusable(alloc, info, &files, false, 150));
+    try t.expect(!try reusable(alloc, info, &files, true, 3700));
+    try t.expect(!try reusable(alloc, info, &files, true, 50));
+    files[0].rel_path = "E02.mkv";
+    try t.expect(!try reusable(alloc, info, &files, true, 150));
 }

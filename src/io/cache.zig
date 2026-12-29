@@ -36,21 +36,10 @@ pub fn buildTempSeasonInfoForRename(
     );
 }
 
-pub fn saveCache(path: []const u8, cache: *CacheData) !void {
-    return store.saveCache(path, cache);
-}
-
-pub fn loadCache(alloc: std.mem.Allocator, path: []const u8) !CacheData {
-    return store.loadCache(alloc, path);
-}
-
-pub fn saveYamlCache(path: []const u8, cache: *YamlCache) !void {
-    return store.saveYamlCache(path, cache);
-}
-
-pub fn loadYamlCache(alloc: std.mem.Allocator, path: []const u8) !YamlCache {
-    return store.loadYamlCache(alloc, path);
-}
+pub const saveCache = store.saveCache;
+pub const loadCache = store.loadCache;
+pub const saveYamlCache = store.saveYamlCache;
+pub const loadYamlCache = store.loadYamlCache;
 
 /// 用一季的 Bangumi 数据 + 本地扫描结果更新 seasons_cache。
 ///
@@ -66,33 +55,31 @@ pub fn updateCache(
     videoExts: []const []const u8,
     subtitleExts: []const []const u8,
 ) !void {
-    const eps_cache = try matcher.buildEpisodeCacheFromLocalFiles(
+    var replacement = try matcher.buildTempSeasonInfoForRename(
         alloc,
-        episodes.items,
+        season.id,
+        season.name,
+        episodes,
         localFiles,
         videoExts,
         subtitleExts,
-        @intCast(episodes.items.len),
+        "E",
     );
+    errdefer replacement.deinit(alloc);
 
     var key_buf: [32]u8 = undefined;
     const key_slice = try std.fmt.bufPrint(&key_buf, "{d}", .{season.id});
-
     if (seasons_cache.getPtr(key_slice)) |old_entry| {
         old_entry.deinit(alloc);
-        old_entry.* = .{
-            .bangumi_season_id = season.id,
-            .bangumi_season_name = try alloc.dupe(u8, season.name),
-            .total_bangumi_episodes = @intCast(episodes.items.len),
-            .episodes = eps_cache,
-        };
+        old_entry.* = replacement;
     } else {
         const key_owned = try alloc.dupe(u8, key_slice);
-        try seasons_cache.put(key_owned, .{
-            .bangumi_season_id = season.id,
-            .bangumi_season_name = try alloc.dupe(u8, season.name),
-            .total_bangumi_episodes = @intCast(episodes.items.len),
-            .episodes = eps_cache,
-        });
+        errdefer alloc.free(key_owned);
+        try seasons_cache.put(key_owned, replacement);
     }
+}
+
+test {
+    _ = store;
+    _ = matcher;
 }

@@ -28,12 +28,7 @@ pub fn endsWithIgnoreAsciiCase(haystack: []const u8, needle: []const u8) bool {
 
 /// ASCII 忽略大小写的 contains（朴素扫描）。
 pub fn containsIgnoreCase(haystack: []const u8, needle: []const u8) bool {
-    if (needle.len == 0 or needle.len > haystack.len) return false;
-    var i: usize = 0;
-    while (i + needle.len <= haystack.len) : (i += 1) {
-        if (std.ascii.eqlIgnoreCase(haystack[i .. i + needle.len], needle)) return true;
-    }
-    return false;
+    return needle.len > 0 and std.ascii.findIgnoreCase(haystack, needle) != null;
 }
 
 /// 生成 ASCII 小写副本（owned slice）。
@@ -48,7 +43,6 @@ pub fn asciiLowerCopy(alloc: std.mem.Allocator, s: []const u8) ![]u8 {
 /// ext 建议包含点（例如 ".mkv"）。
 pub fn isExtInListIgnoreAsciiCase(ext: []const u8, list: []const []const u8) bool {
     for (list) |v| {
-        if (std.ascii.eqlIgnoreCase(ext, v)) return true;
         if (endsWithIgnoreAsciiCase(ext, v)) return true;
     }
     return false;
@@ -56,13 +50,13 @@ pub fn isExtInListIgnoreAsciiCase(ext: []const u8, list: []const []const u8) boo
 
 /// 是否为视频文件（按扩展名判断，忽略大小写）。
 pub fn isVideoFile(name: []const u8) bool {
-    const ext = std.fs.path.extension(name);
+    const ext = std.Io.Dir.path.extension(name);
     return isExtInListIgnoreAsciiCase(ext, default_video_exts[0..]);
 }
 
 /// 是否为字幕文件（按扩展名判断；支持复合后缀；忽略大小写）。
 pub fn isSubtitleFile(name: []const u8) bool {
-    const ext = std.fs.path.extension(name);
+    const ext = std.Io.Dir.path.extension(name);
     return isExtInListIgnoreAsciiCase(ext, subtitle_base_suffixes[0..]);
 }
 
@@ -71,24 +65,34 @@ pub fn isSubtitleFile(name: []const u8) bool {
 /// 规则：
 /// - 替换 Windows 不允许的字符为 `_`
 /// - 去掉末尾的点/空格
-/// - 做长度裁剪（避免过长路径）
+/// - 保持 UTF-8 边界，不生成空路径、点路径或 Windows 设备名
 pub fn sanitizeFilename(alloc: std.mem.Allocator, name: []const u8) ![]u8 {
-    var out = std.ArrayList(u8).empty;
-    defer out.deinit(alloc);
-
-    for (name) |c| {
-        const invalid = switch (c) {
-            '\\', '/', ':', '*', '?', '"', '<', '>', '|' => true,
-            else => false,
+    var buffer: [240]u8 = undefined;
+    var end = @min(name.len, buffer.len);
+    while (end > 0 and end < name.len and name[end] & 0xc0 == 0x80) end -= 1;
+    for (name[0..end], 0..) |c, i| {
+        buffer[i] = switch (c) {
+            0...31, '\\', '/', ':', '*', '?', '"', '<', '>', '|' => '_',
+            else => c,
         };
-        try out.append(alloc, if (invalid) '_' else c);
     }
+    const safe = std.mem.trimEnd(u8, buffer[0..end], ". ");
+    if (safe.len == 0) return alloc.dupe(u8, "_");
+    // Windows 对带扩展名的设备名也会特殊处理，例如 NUL.txt。
+    const stem = std.mem.trimEnd(u8, safe[0 .. std.mem.findScalar(u8, safe, '.') orelse safe.len], " ");
+    if (isReservedDevice(stem)) buffer[0] = '_';
+    return alloc.dupe(u8, safe);
+}
 
-    while (out.items.len > 0 and (out.items[out.items.len - 1] == '.' or out.items[out.items.len - 1] == ' ')) _ = out.pop();
-    if (out.items.len > 240) out.shrinkRetainingCapacity(240);
-    while (out.items.len > 0 and (out.items[out.items.len - 1] == '.' or out.items[out.items.len - 1] == ' ')) _ = out.pop();
-
-    return out.toOwnedSlice(alloc);
+fn isReservedDevice(stem: []const u8) bool {
+    for ([_][]const u8{ "CON", "PRN", "AUX", "NUL", "CONIN$", "CONOUT$" }) |device| {
+        if (std.ascii.eqlIgnoreCase(stem, device)) return true;
+    }
+    if (stem.len <= 3) return false;
+    if (!std.ascii.eqlIgnoreCase(stem[0..3], "COM") and !std.ascii.eqlIgnoreCase(stem[0..3], "LPT")) return false;
+    const suffix = stem[3..];
+    return (suffix.len == 1 and std.ascii.isDigit(suffix[0])) or
+        std.mem.eql(u8, suffix, "¹") or std.mem.eql(u8, suffix, "²") or std.mem.eql(u8, suffix, "³");
 }
 
 test "sanitizeFilename replaces invalid and trims" {
@@ -96,6 +100,19 @@ test "sanitizeFilename replaces invalid and trims" {
     const out = try sanitizeFilename(alloc, "a:b*?c. ");
     defer alloc.free(out);
     try std.testing.expectEqualStrings("a_b__c", out);
+}
+
+test "sanitizeFilename protects path components and preserves UTF-8" {
+    const alloc = std.testing.allocator;
+    for ([_][]const u8{ "", ".", "..", " .. ", "NUL.txt", "aux", "Lpt1", "COM².a", "\x01" }) |name| {
+        const out = try sanitizeFilename(alloc, name);
+        defer alloc.free(out);
+        try std.testing.expect(std.mem.startsWith(u8, out, "_"));
+    }
+    const long = try sanitizeFilename(alloc, @as([239]u8, @splat('a')) ++ "猫");
+    defer alloc.free(long);
+    try std.testing.expectEqual(239, long.len);
+    try std.testing.expect(std.unicode.utf8ValidateSlice(long));
 }
 
 test "isVideoFile/isSubtitleFile basic" {

@@ -27,26 +27,42 @@ pub const LocalFileInfo = struct {
 /// 读取目录下的一级子目录名称列表。
 ///
 /// 返回的每个字符串都由 `alloc` 分配，调用方负责释放。
-pub fn readTopFolders(alloc: std.mem.Allocator, path: []const u8) ![][]const u8 {
+pub fn readTopFolders(io: std.Io, alloc: std.mem.Allocator, path: []const u8) ![][]const u8 {
     var out = std.ArrayList([]const u8).empty;
-    errdefer out.deinit(alloc);
-
-    var dir = try std.fs.cwd().openDir(path, .{ .iterate = true });
-    defer dir.close();
-
-    var it = dir.iterate();
-    while (try it.next()) |entry| {
-        if (entry.kind != .directory) continue;
-        try out.append(alloc, try alloc.dupe(u8, entry.name));
+    errdefer {
+        for (out.items) |name| alloc.free(name);
+        out.deinit(alloc);
     }
 
+    const dir = try std.Io.Dir.cwd().openDir(io, path, .{ .iterate = true });
+    defer dir.close(io);
+    var it = dir.iterate();
+    while (try it.next(io)) |entry| {
+        if (entry.kind != .directory) continue;
+        try out.ensureUnusedCapacity(alloc, 1);
+        out.appendAssumeCapacity(try alloc.dupe(u8, entry.name));
+    }
     return out.toOwnedSlice(alloc);
 }
 
-// 文件类型判断/大小写工具统一放在 io/util.zig。
+pub fn matchesMediaFile(
+    basename: []const u8,
+    season_filter: ?u8,
+    treat_unmarked_as_s1: bool,
+    series_hint: ?[]const u8,
+) bool {
+    if (!util.isVideoFile(basename) and !util.isSubtitleFile(basename)) return false;
+    if (series_hint) |hint| {
+        if (std.ascii.findIgnoreCase(basename, hint) == null) return false;
+    }
+    const sn = season_filter orelse return true;
+    const detected = filter.detectSeasonNumber(basename) orelse return treat_unmarked_as_s1 and sn == 1;
+    return detected == sn;
+}
 
-/// 扫描 WorkItem 对应目录下的所有文件，并按季/系列提示进行过滤。
+/// 递归扫描媒体文件；目录不可访问时不能假装扫描成功、返回空列表。
 pub fn scanLocalFiles(
+    io: std.Io,
     alloc: std.mem.Allocator,
     base_dir: []const u8,
     input_rel: []const u8,
@@ -54,61 +70,34 @@ pub fn scanLocalFiles(
     treat_unmarked_as_s1: bool,
     series_hint: ?[]const u8,
 ) !std.ArrayList(LocalFileInfo) {
-    var localFiles = std.ArrayList(LocalFileInfo).empty;
+    var files = std.ArrayList(LocalFileInfo).empty;
     errdefer {
-        for (localFiles.items) |file| file.deinit(alloc);
-        localFiles.deinit(alloc);
+        for (files.items) |file| file.deinit(alloc);
+        files.deinit(alloc);
     }
-
-    const walkPath = std.fs.path.join(alloc, &[_][]const u8{ base_dir, input_rel }) catch null;
-    defer if (walkPath) |p| alloc.free(p);
-
-    if (walkPath) |p| {
-        const dir_opt: ?std.fs.Dir = std.fs.cwd().openDir(p, .{ .iterate = true }) catch null;
-        if (dir_opt) |d0| {
-            var d = d0;
-            defer d.close();
-
-            const walker_opt = d.walk(alloc) catch null;
-            if (walker_opt) |w0| {
-                var w = w0;
-                defer w.deinit();
-
-                while (try w.next()) |entry| {
-                    if (entry.kind != .file) continue;
-
-                    const basename = entry.basename;
-                    const rel_path = entry.path;
-
-                    if (series_hint) |hint| {
-                        if (std.ascii.indexOfIgnoreCase(basename, hint) == null) continue;
-                    }
-
-                    if (season_filter) |sn| {
-                        const sn_opt = filter.detectSeasonNumber(basename);
-                        if (sn_opt == null) {
-                            if (!(treat_unmarked_as_s1 and sn == 1)) continue;
-                        } else if (sn_opt.? != sn) {
-                            continue;
-                        }
-                    }
-
-                    const stem = std.fs.path.stem(basename);
-                    const ext = std.fs.path.extension(basename);
-                    const full = try std.fs.path.join(alloc, &[_][]const u8{ base_dir, input_rel, rel_path });
-
-                    try localFiles.append(alloc, .{
-                        .rel_path = try alloc.dupe(u8, rel_path),
-                        .name_only = try alloc.dupe(u8, stem),
-                        .ext = try alloc.dupe(u8, ext),
-                        .full_path = full,
-                    });
-                }
-            }
-        }
+    const path = try std.Io.Dir.path.join(alloc, &.{ base_dir, input_rel });
+    defer alloc.free(path);
+    const dir = try std.Io.Dir.cwd().openDir(io, path, .{ .iterate = true });
+    defer dir.close(io);
+    var walker = try dir.walk(alloc);
+    defer walker.deinit();
+    while (try walker.next(io)) |entry| {
+        if (entry.kind != .file or !matchesMediaFile(entry.basename, season_filter, treat_unmarked_as_s1, series_hint)) continue;
+        try files.ensureUnusedCapacity(alloc, 1);
+        const rel = try alloc.dupe(u8, entry.path);
+        errdefer alloc.free(rel);
+        const stem = try alloc.dupe(u8, std.Io.Dir.path.stem(entry.basename));
+        errdefer alloc.free(stem);
+        const ext = try alloc.dupe(u8, std.Io.Dir.path.extension(entry.basename));
+        errdefer alloc.free(ext);
+        files.appendAssumeCapacity(.{
+            .rel_path = rel,
+            .name_only = stem,
+            .ext = ext,
+            .full_path = try std.Io.Dir.path.join(alloc, &.{ path, rel }),
+        });
     }
-
-    return localFiles;
+    return files;
 }
 
 /// 一个“处理单元”。
@@ -120,14 +109,58 @@ pub const WorkItem = struct {
     season_filter: ?u8,
     treat_unmarked_as_s1: bool,
     series_hint: ?[]const u8,
+
+    pub fn deinit(self: WorkItem, alloc: std.mem.Allocator) void {
+        alloc.free(self.key);
+        alloc.free(self.input_rel);
+        alloc.free(self.output_rel);
+        alloc.free(self.search_term);
+        if (self.series_hint) |hint| alloc.free(hint);
+    }
 };
 
-/// 根据扫描到的顶层目录列表，构建 WorkItem 列表。
-///
-/// 构建策略：
-/// 1) 若检测到明确的季子目录（例如 "Season 2" / "S02"），则每个季目录单独生成一个 WorkItem。
-/// 2) 否则尝试从文件名/路径中推断多季（例如同一目录下出现 S01/S02/S03）。
+fn makeWorkItem(
+    alloc: std.mem.Allocator,
+    folder: []const u8,
+    base_name: []const u8,
+    season: ?u8,
+    season_dir: ?[]const u8,
+) !WorkItem {
+    const mixed = season != null and season_dir == null;
+    const input_rel = if (season_dir) |dir|
+        try std.Io.Dir.path.join(alloc, &.{ folder, dir })
+    else
+        try alloc.dupe(u8, folder);
+    errdefer alloc.free(input_rel);
+    const key = if (mixed)
+        try std.fmt.allocPrint(alloc, "{s}::S{d}", .{ folder, season.? })
+    else
+        try alloc.dupe(u8, input_rel);
+    errdefer alloc.free(key);
+    const output_rel = if (mixed)
+        try std.fmt.allocPrint(alloc, "{s}{c}Season {d}", .{ folder, std.Io.Dir.path.sep, season.? })
+    else
+        try alloc.dupe(u8, input_rel);
+    errdefer alloc.free(output_rel);
+    const term = if ((season orelse 1) > 1)
+        try std.fmt.allocPrint(alloc, "{s} Season {d}", .{ base_name, season.? })
+    else
+        try alloc.dupe(u8, base_name);
+    return .{
+        .key = key,
+        .input_rel = input_rel,
+        .output_rel = output_rel,
+        .search_term = term,
+        .season_filter = if (mixed) season else null,
+        .treat_unmarked_as_s1 = mixed and season.? == 1,
+        // 文件名可能只有 S01E01；清洗后的目录名不一定出现在文件名中。
+        .series_hint = null,
+    };
+}
+
+/// 明确的季目录优先；否则从同目录混放的媒体文件识别全部季号。
 pub fn buildWorkItems(
+    io: std.Io,
     alloc: std.mem.Allocator,
     base_dir: []const u8,
     top_folders: []const []const u8,
@@ -135,245 +168,69 @@ pub fn buildWorkItems(
 ) ![]WorkItem {
     var out = std.ArrayList(WorkItem).empty;
     errdefer {
-        for (out.items) |it| {
-            alloc.free(it.key);
-            alloc.free(it.input_rel);
-            alloc.free(it.output_rel);
-            alloc.free(it.search_term);
-            if (it.series_hint) |h| alloc.free(h);
-        }
+        for (out.items) |item| item.deinit(alloc);
         out.deinit(alloc);
     }
 
-    // 从任意文本中标记出现过的季号（形如 S1/S02/...）。
-    const markSeasonsFromText = struct {
-        /// 扫描 text，找出形如 Sxx 的季号并记录到 found。
-        fn run(text: []const u8, found: *[33]bool, found_count: *usize) void {
-            var i: usize = 0;
-            while (i + 1 < text.len) : (i += 1) {
-                const c = text[i];
-                if (c != 'S' and c != 's') continue;
-                if (i + 1 >= text.len or !std.ascii.isDigit(text[i + 1])) continue;
-                var k = i + 1;
-                while (k < text.len and std.ascii.isDigit(text[k])) : (k += 1) {}
-                const n = std.fmt.parseInt(u8, text[i + 1 .. k], 10) catch 0;
-                if (n > 0 and n < found.len and !found[n]) {
-                    found[n] = true;
-                    found_count.* += 1;
-                }
-            }
-        }
-    };
-
     for (top_folders) |folder| {
-        const abs_folder = try std.fs.path.join(alloc, &[_][]const u8{ base_dir, folder });
-        defer alloc.free(abs_folder);
+        const path = try std.Io.Dir.path.join(alloc, &.{ base_dir, folder });
+        defer alloc.free(path);
+        const dir = try std.Io.Dir.cwd().openDir(io, path, .{ .iterate = true });
+        defer dir.close(io);
 
-        var season_dirs = std.ArrayList(struct { name: []const u8, season: u8 }).empty;
-        defer {
-            for (season_dirs.items) |sd| alloc.free(sd.name);
-            season_dirs.deinit(alloc);
+        const raw_name = try filter.extractAnimeName(alloc, folder);
+        defer alloc.free(raw_name);
+        const base_name = try filter.applyCustomRules(alloc, raw_name, custom_rules);
+        defer alloc.free(base_name);
+
+        var has_season_dirs = false;
+        var it = dir.iterate();
+        while (try it.next(io)) |entry| {
+            if (entry.kind != .directory) continue;
+            const season = filter.parseSeasonFromDirName(entry.name) orelse continue;
+            try out.ensureUnusedCapacity(alloc, 1);
+            out.appendAssumeCapacity(try makeWorkItem(alloc, folder, base_name, season, entry.name));
+            has_season_dirs = true;
+        }
+        if (has_season_dirs) continue;
+
+        // 不在第 3 季或第 600 个文件处提前结束，否则后续季会被过滤掉。
+        var found: std.StaticBitSet(256) = .empty;
+        var walker = try dir.walk(alloc);
+        defer walker.deinit();
+        while (try walker.next(io)) |entry| {
+            if (entry.kind != .file or !matchesMediaFile(entry.basename, null, false, null)) continue;
+            if (filter.detectSeasonNumber(entry.basename)) |sn| found.set(sn);
         }
 
-        const dir_opt: ?std.fs.Dir = std.fs.cwd().openDir(abs_folder, .{ .iterate = true }) catch null;
-        if (dir_opt) |d0| {
-            var d = d0;
-            defer d.close();
-            var it = d.iterate();
-            while (it.next() catch null) |entry| {
-                if (entry.kind != .directory) continue;
-                if (filter.parseSeasonFromDirName(entry.name)) |sn| {
-                    try season_dirs.append(alloc, .{ .name = try alloc.dupe(u8, entry.name), .season = sn });
-                }
-            }
+        // 兼容目录上直接标记 S01+S02 的合集。
+        for (folder, 0..) |c, i| {
+            if (c != 'S' and c != 's') continue;
+            var end = i + 1;
+            while (end < folder.len and std.ascii.isDigit(folder[end])) : (end += 1) {}
+            if (end == i + 1) continue;
+            const sn = std.fmt.parseInt(u8, folder[i + 1 .. end], 10) catch continue;
+            if (sn > 0) found.set(sn);
         }
 
-        if (season_dirs.items.len > 0) {
-            const base_name0 = try filter.extractAnimeName(alloc, folder);
-            defer alloc.free(base_name0);
-            const base_name = try filter.applyCustomRules(alloc, base_name0, custom_rules);
-            defer alloc.free(base_name);
-
-            for (season_dirs.items) |sd| {
-                const rel = try std.fs.path.join(alloc, &[_][]const u8{ folder, sd.name });
-                const key = try alloc.dupe(u8, rel);
-                const input_rel = try alloc.dupe(u8, rel);
-                const output_rel = try alloc.dupe(u8, rel);
-                alloc.free(rel);
-
-                const term = if (sd.season <= 1)
-                    try alloc.dupe(u8, base_name)
-                else
-                    try std.fmt.allocPrint(alloc, "{s} Season {d}", .{ base_name, sd.season });
-
-                try out.append(alloc, .{
-                    .key = key,
-                    .input_rel = input_rel,
-                    .output_rel = output_rel,
-                    .search_term = term,
-                    .season_filter = null,
-                    .treat_unmarked_as_s1 = false,
-                    .series_hint = null,
-                });
-            }
+        if (found.count() < 2) {
+            try out.ensureUnusedCapacity(alloc, 1);
+            out.appendAssumeCapacity(try makeWorkItem(alloc, folder, base_name, null, null));
         } else {
-            var found: [33]bool = .{false} ** 33;
-            var found_count: usize = 0;
-
-            const dir_opt2: ?std.fs.Dir = std.fs.cwd().openDir(abs_folder, .{ .iterate = true }) catch null;
-            if (dir_opt2) |d0| {
-                var d = d0;
-                defer d.close();
-
-                const walker_opt = d.walk(alloc) catch null;
-                if (walker_opt) |w0| {
-                    var w = w0;
-                    defer w.deinit();
-                    var seen: usize = 0;
-                    while (seen < 600) : (seen += 1) {
-                        const next = w.next() catch null;
-                        if (next == null) break;
-                        const entry = next.?;
-                        if (entry.kind != .file) continue;
-                        const bn = entry.basename;
-                        if (!util.isVideoFile(bn) and !util.isSubtitleFile(bn)) continue;
-                        if (filter.detectSeasonNumber(bn)) |sn| {
-                            if (sn < found.len and !found[sn]) {
-                                found[sn] = true;
-                                found_count += 1;
-                            }
-                        }
-                        if (found_count >= 3) break;
-                    }
-                }
-            }
-
-            const base_name0 = try filter.extractAnimeName(alloc, folder);
-            defer alloc.free(base_name0);
-            const base_name = try filter.applyCustomRules(alloc, base_name0, custom_rules);
-            defer alloc.free(base_name);
-
-            markSeasonsFromText.run(folder, &found, &found_count);
-
-            if (found_count >= 2) {
-                const hint = try alloc.dupe(u8, base_name);
-                var sn: u8 = 1;
-                while (sn < found.len) : (sn += 1) {
-                    if (!found[sn]) continue;
-
-                    const key = try std.fmt.allocPrint(alloc, "{s}::S{d}", .{ folder, sn });
-                    const input_rel = try alloc.dupe(u8, folder);
-
-                    const season_dir_name = try std.fmt.allocPrint(alloc, "Season {d}", .{sn});
-                    defer alloc.free(season_dir_name);
-
-                    const output_rel = try std.fs.path.join(alloc, &[_][]const u8{ folder, season_dir_name });
-
-                    const term = if (sn <= 1)
-                        try alloc.dupe(u8, base_name)
-                    else
-                        try std.fmt.allocPrint(alloc, "{s} Season {d}", .{ base_name, sn });
-
-                    try out.append(alloc, .{
-                        .key = key,
-                        .input_rel = input_rel,
-                        .output_rel = output_rel,
-                        .search_term = term,
-                        .season_filter = sn,
-                        .treat_unmarked_as_s1 = sn == 1,
-                        .series_hint = try alloc.dupe(u8, hint),
-                    });
-                }
-                alloc.free(hint);
-            } else {
-                const key = try alloc.dupe(u8, folder);
-                const input_rel = try alloc.dupe(u8, folder);
-                const output_rel = try alloc.dupe(u8, folder);
-                const term = try alloc.dupe(u8, base_name);
-
-                try out.append(alloc, .{
-                    .key = key,
-                    .input_rel = input_rel,
-                    .output_rel = output_rel,
-                    .search_term = term,
-                    .season_filter = null,
-                    .treat_unmarked_as_s1 = false,
-                    .series_hint = null,
-                });
+            try out.ensureUnusedCapacity(alloc, found.count());
+            var seasons = found.iterator(.{});
+            while (seasons.next()) |sn| {
+                out.appendAssumeCapacity(try makeWorkItem(alloc, folder, base_name, @intCast(sn), null));
             }
         }
     }
-
     return out.toOwnedSlice(alloc);
-}
-
-/// 扫描 WorkItem 下某个子目录，并仅保留“看起来像特别篇/SP”的文件。
-///
-/// 适用场景：例如“映像特典”目录里混有 OP/ED/PV/MENU/CM 等素材，
-/// 这些文件名常带数字（如 "ED 1"）会被误识别成集号，导致覆盖 SP01/02。
-///
-/// 返回的 ArrayList 内每个 `LocalFileInfo` 都是 owned，调用方负责逐个 deinit。
-pub fn scanLikelySpecialEpisodeFilesInSubfolder(
-    alloc: std.mem.Allocator,
-    base_dir: []const u8,
-    wi_input_rel: []const u8,
-    folder_name: []const u8,
-    series_hint: ?[]const u8,
-) !std.ArrayList(LocalFileInfo) {
-    const rel_special = try std.fs.path.join(alloc, &[_][]const u8{ wi_input_rel, folder_name });
-    defer alloc.free(rel_special);
-
-    var files = try scanLocalFiles(
-        alloc,
-        base_dir,
-        rel_special,
-        null,
-        false,
-        series_hint,
-    );
-    errdefer {
-        for (files.items) |f| f.deinit(alloc);
-        files.deinit(alloc);
-    }
-
-    var i: usize = 0;
-    while (i < files.items.len) {
-        if (!isLikelySpecialEpisodeName(files.items[i].name_only)) {
-            files.items[i].deinit(alloc);
-            _ = files.orderedRemove(i);
-            continue;
-        }
-        i += 1;
-    }
-
-    return files;
-}
-
-/// 检测某个目录下是否存在任意一个指定的子目录名。
-///
-/// 用途：在处理“特典目录”前先快速判断是否有必要继续（避免无谓 API 请求）。
-pub fn anyNamedSubfolderExists(
-    alloc: std.mem.Allocator,
-    parent_dir: []const u8,
-    folder_names: []const []const u8,
-) bool {
-    for (folder_names) |folder_name| {
-        const child = std.fs.path.join(alloc, &[_][]const u8{ parent_dir, folder_name }) catch continue;
-        defer alloc.free(child);
-
-        if (std.fs.cwd().openDir(child, .{ .iterate = true })) |dir_val| {
-            var d = dir_val;
-            d.close();
-            return true;
-        } else |_| {}
-    }
-    return false;
 }
 
 /// 判断一个文件名（不含扩展名）是否“像是”特别篇/特典正片条目。
 ///
 /// 目标：只命中真正的特别篇(例如 特别篇1/2、SP01)，避免 OP/ED/PV/MENU/CM 等素材误伤。
-fn isLikelySpecialEpisodeName(name_only: []const u8) bool {
+pub fn isLikelySpecialEpisodeName(name_only: []const u8) bool {
     if (name_only.len == 0) return false;
 
     // 明确关键词：特别篇/特別篇
@@ -392,4 +249,68 @@ fn isLikelySpecialEpisodeName(name_only: []const u8) bool {
     }
 
     return false;
+}
+
+test "mixed folders include every season, bare filenames and nested subtitles" {
+    const io = std.testing.io;
+    const alloc = std.testing.allocator;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    try tmp.dir.createDirPath(io, "Show/subs");
+    for ([_][]const u8{ "Show/S01E01.mkv", "Show/S02E01.mkv", "Show/S03E01.mkv", "Show/S04E01.mkv", "Show/subs/S04E01.sc.ass", "Show/S09E01.nfo" }) |name| {
+        try tmp.dir.writeFile(io, .{ .sub_path = name, .data = "" });
+    }
+    const base = try tmp.dir.realPathFileAlloc(io, ".", alloc);
+    defer alloc.free(base);
+    const folders = try readTopFolders(io, alloc, base);
+    defer {
+        for (folders) |name| alloc.free(name);
+        alloc.free(folders);
+    }
+    const items = try buildWorkItems(io, alloc, base, folders, &.{});
+    defer {
+        for (items) |item| item.deinit(alloc);
+        alloc.free(items);
+    }
+    try std.testing.expectEqual(4, items.len);
+    const last = items[3];
+    try std.testing.expectEqualStrings("Show Season 4", last.search_term);
+    var files = try scanLocalFiles(io, alloc, base, last.input_rel, last.season_filter, last.treat_unmarked_as_s1, last.series_hint);
+    defer {
+        for (files.items) |file| file.deinit(alloc);
+        files.deinit(alloc);
+    }
+    try std.testing.expectEqual(2, files.items.len);
+    try std.testing.expectError(error.FileNotFound, scanLocalFiles(io, alloc, base, "missing", null, false, null));
+}
+
+test "season subdirectories and special episode filtering" {
+    const io = std.testing.io;
+    const alloc = std.testing.allocator;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    try tmp.dir.createDirPath(io, "Show/第2季/Bonus");
+    for ([_][]const u8{ "Show/第2季/Bonus/ED01.mkv", "Show/第2季/Bonus/SP01.mkv", "Show/第2季/Bonus/特別篇2.srt" }) |name| {
+        try tmp.dir.writeFile(io, .{ .sub_path = name, .data = "" });
+    }
+    const base = try tmp.dir.realPathFileAlloc(io, ".", alloc);
+    defer alloc.free(base);
+    const items = try buildWorkItems(io, alloc, base, &.{"Show"}, &.{});
+    defer {
+        for (items) |item| item.deinit(alloc);
+        alloc.free(items);
+    }
+    try std.testing.expectEqual(1, items.len);
+    try std.testing.expectEqualStrings("Show Season 2", items[0].search_term);
+    var files = try scanLocalFiles(io, alloc, base, items[0].input_rel, null, false, null);
+    defer {
+        for (files.items) |file| file.deinit(alloc);
+        files.deinit(alloc);
+    }
+    var count: usize = 0;
+    for (files.items) |file| {
+        if (isLikelySpecialEpisodeName(file.name_only)) count += 1;
+    }
+    try std.testing.expectEqual(3, files.items.len);
+    try std.testing.expectEqual(2, count);
 }
