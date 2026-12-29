@@ -86,6 +86,10 @@ fn writeJsonCache(jw: *std.json.Stringify, cache: *const CacheData) !void {
             try jw.beginObject();
             try jw.objectField("bangumi_sort");
             try jw.write(episode.bangumi_sort);
+            if (episode.bangumi_ep) |ep| {
+                try jw.objectField("bangumi_ep");
+                try jw.write(ep);
+            }
             try jw.objectField("bangumi_name");
             try jw.write(episode.bangumi_name);
             try jw.objectField("video_src");
@@ -131,6 +135,7 @@ pub fn saveCache(io: std.Io, path: []const u8, cache: *CacheData) !void {
 
 const JsonEpisode = struct {
     bangumi_sort: f64,
+    bangumi_ep: ?i32 = null,
     bangumi_name: []const u8,
     video_src: ?[]const u8 = null,
     video_dst: ?[]const u8 = null,
@@ -211,6 +216,7 @@ fn parseJsonCache(alloc: std.mem.Allocator, data: []const u8) !CacheData {
             if (!std.math.isFinite(ep.bangumi_sort)) return error.InvalidCacheFile;
             var episode = CachedEpisodeInfo{
                 .bangumi_sort = ep.bangumi_sort,
+                .bangumi_ep = ep.bangumi_ep,
                 .bangumi_name = try alloc.dupe(u8, ep.bangumi_name),
                 .video_src = null,
                 .video_dst = null,

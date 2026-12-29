@@ -1,6 +1,6 @@
 const std = @import("std");
 const regex = @import("regex.zig");
-const util = @import("util.zig");
+const title = @import("title.zig");
 
 /// filter 模块：负责“文本解析/命名推断/规则应用”。
 ///
@@ -10,54 +10,11 @@ const util = @import("util.zig");
 /// - 应用用户自定义规则（类正则/正则），对关键词做清洗
 // 大小写无关的字符串判断统一放在 io/util.zig。
 
-/// “第2季”和“第二季”都按完整标记匹配，避免把“第一集 … 第二季”解析成 1。
-fn chineseSeasonToInt(text: []const u8) ?u8 {
-    var rest = text;
-    while (std.mem.find(u8, rest, "第")) |start| {
-        rest = rest[start + "第".len ..];
-        const end = std.mem.find(u8, rest, "季") orelse return null;
-        const number = rest[0..end];
-        for ([_][]const u8{ "一", "二", "三", "四", "五", "六", "七", "八", "九", "十" }, 1..) |numeral, n| {
-            if (std.mem.eql(u8, number, numeral)) return @intCast(n);
-        }
-        if (number.len == 0 or std.mem.findNone(u8, number, "0123456789") != null) continue;
-        const season = std.fmt.parseInt(u8, number, 10) catch continue;
-        if (season > 0) return season;
-    }
-    return null;
-}
-
-fn parseSeasonDigits(text: []const u8) ?u8 {
-    const end = std.mem.findNone(u8, text, "0123456789") orelse text.len;
-    if (end == 0) return null;
-    const season = std.fmt.parseInt(u8, text[0..end], 10) catch return null;
-    return if (season == 0) null else season;
-}
-
-fn parseSeasonLabel(text: []const u8) ?u8 {
-    if (std.ascii.findIgnoreCase(text, "season")) |idx| {
-        const number = std.mem.trimStart(u8, text[idx + "season".len ..], " _-");
-        if (parseSeasonDigits(number)) |sn| return sn;
-    }
-    return chineseSeasonToInt(text);
-}
-
-/// 支持 S02 / S2E03、Season 2、第二季 / 第2季。
-pub fn detectSeasonNumber(text: []const u8) ?u8 {
-    for (text, 0..) |c, i| {
-        if (c != 'S' and c != 's') continue;
-        if (parseSeasonDigits(text[i + 1 ..])) |sn| return sn;
-    }
-    return parseSeasonLabel(text);
-}
-
-/// 目录中的 Sxx 简写仅在开头识别。
-pub fn parseSeasonFromDirName(name: []const u8) ?u8 {
-    if (name.len > 1 and (name[0] == 'S' or name[0] == 's')) {
-        if (parseSeasonDigits(name[1..])) |sn| return sn;
-    }
-    return parseSeasonLabel(name);
-}
+pub const collectSeasons = title.collectSeasons;
+pub const detectSeasonNumber = title.detectSeasonNumber;
+pub const parseSeasonFromDirName = title.parseSeasonFromDirName;
+pub const extractAnimeName = title.extractAnimeName;
+pub const seasonBase = title.seasonBase;
 
 /// 用于判断“文件夹看起来是 S1，但 API 名称可能是续作”的情况。
 ///
@@ -77,94 +34,6 @@ pub fn needVerifySeason(folder_key: []const u8, api_name: []const u8) bool {
 pub fn namesRoughlyMatch(a: []const u8, b: []const u8) bool {
     if (a.len == 0 or b.len == 0) return false;
     return (std.ascii.findIgnoreCase(a, b) != null) or (std.ascii.findIgnoreCase(b, a) != null);
-}
-
-/// 清理常见画质/编码/字幕组标签等噪音信息。
-///
-/// 这是一个“偏保守”的启发式清洗：目标是让搜索词更接近番剧标题。
-fn cleanVideoQualityInfo(alloc: std.mem.Allocator, input: []const u8) ![]const u8 {
-    const quality_patterns = [_][]const u8{
-        " 1080p",  " 1080P",  " 720p",   " 720P",    " 480p",   " 480P",   " 2160p",   " 4K",
-        " HEVC",   " H.265",  " H265",   " AVC",     " H.264",  " H264",   " x264",    " x265",
-        " 10-bit", " 10bit",  " 8-bit",  " 8bit",    "--10bit", " -10bit", " BDRip",   " BDrip",
-        " WEB-DL", " WEBDL",  " BluRay", " Blu-ray", " AAC",    " FLAC",   " DTS",     " AC3",
-        " CHT",    " CHS",    " GB",     " BIG5",    "[Baha]",  "[Bdrip]", "[WEB-DL]", "[BDRip]",
-        " Baha",   " WEB-DL", " BDRip",  "[Fin]",    " [Fin]",
-    };
-
-    var result: std.ArrayList(u8) = .empty;
-    defer result.deinit(alloc);
-    try result.appendSlice(alloc, input);
-    for (quality_patterns) |pattern| {
-        if (std.mem.find(u8, result.items, pattern)) |idx| {
-            result.replaceRangeAssumeCapacity(idx, pattern.len, "");
-        }
-    }
-    if (std.mem.find(u8, result.items, "【")) |start| {
-        if (std.mem.find(u8, result.items[start..], "】")) |end| {
-            result.replaceRangeAssumeCapacity(start, end + "】".len, "");
-        }
-    }
-    return alloc.dupe(u8, std.mem.trim(u8, result.items, &std.ascii.whitespace));
-}
-
-fn isEpisodeToken(token: []const u8) bool {
-    if (token.len == 0) return false;
-    const number = if (token[0] == 'E' or token[0] == 'e') token[1..] else token;
-    return number.len > 0 and number.len <= 6 and std.ascii.isDigit(number[0]) and
-        std.mem.findNone(u8, number, "0123456789.") == null;
-}
-
-/// 从文件夹名中提取番剧关键词。先在原始切片上去掉集号，再转换季号，
-/// 避免把 Season 2 末尾的 2 当集号，或在释放后读取裁剪出的切片。
-pub fn extractAnimeName(alloc: std.mem.Allocator, line: []const u8) ![]const u8 {
-    var result = std.mem.trim(u8, line, &std.ascii.whitespace);
-    if (result.len == 0) return alloc.dupe(u8, "");
-
-    if (result[0] == '[') {
-        var parts = std.mem.tokenizeAny(u8, result, "[]");
-        var index: usize = 0;
-        while (parts.next()) |part| {
-            const text = std.mem.trim(u8, part, &std.ascii.whitespace);
-            if (text.len == 0) continue;
-            if (index > 0 and !std.ascii.eqlIgnoreCase(text, "rev")) {
-                result = text;
-                break;
-            }
-            index += 1;
-        }
-    } else if (std.mem.findScalar(u8, result, '_')) |idx| {
-        result = std.mem.trimEnd(u8, result[0..idx], &std.ascii.whitespace);
-    }
-
-    if (std.mem.findScalarLast(u8, result, '-')) |dash| {
-        const suffix = std.mem.trimStart(u8, result[dash + 1 ..], &std.ascii.whitespace);
-        const first = suffix[0 .. std.mem.findScalar(u8, suffix, ' ') orelse suffix.len];
-        if (isEpisodeToken(first)) result = std.mem.trimEnd(u8, result[0..dash], &std.ascii.whitespace);
-    }
-    if (std.mem.findScalarLast(u8, result, ' ')) |space| {
-        const token = result[space + 1 ..];
-        const prefix = std.mem.trimEnd(u8, result[0..space], &std.ascii.whitespace);
-        if (token.len <= 4 and isEpisodeToken(token) and !util.endsWithIgnoreAsciiCase(prefix, "season")) {
-            result = prefix;
-        }
-    }
-
-    // 只转换独立的 Sxx 标记，保留标题和其它词中的 s。
-    if (std.mem.findLastAny(u8, result, "Ss")) |idx| {
-        if (idx > 0 and (result[idx - 1] == ' ' or result[idx - 1] == '.')) {
-            const suffix = result[idx + 1 ..];
-            const end = std.mem.findAny(u8, suffix, " -") orelse suffix.len;
-            if (end > 0 and end <= 3 and std.mem.findNone(u8, suffix[0..end], "0123456789") == null) {
-                if (parseSeasonDigits(suffix[0..end])) |season| {
-                    const converted = try std.fmt.allocPrint(alloc, "{s} Season {d}{s}", .{ result[0 .. idx - 1], season, suffix[end..] });
-                    defer alloc.free(converted);
-                    return cleanVideoQualityInfo(alloc, converted);
-                }
-            }
-        }
-    }
-    return cleanVideoQualityInfo(alloc, result);
 }
 
 /// 从文件名中提取集号（非常简化的实现）。
@@ -190,46 +59,8 @@ pub fn extractEpisodeNumber(filename: []const u8) ?i32 {
     return null;
 }
 
-/// 清理名称，移除常见的字幕组标签、分辨率等信息（简化版）。
-///
-/// 主要用于对展示名/搜索名做二次去噪。
-pub fn cleanAnimeName(alloc: std.mem.Allocator, name: []const u8) ![]const u8 {
-    var result: std.ArrayList(u8) = .empty;
-    defer result.deinit(alloc);
-
-    // 移除方括号内容 [XXX]
-    var in_bracket = false;
-    for (name) |c| {
-        if (c == '[') {
-            in_bracket = true;
-            continue;
-        }
-        if (c == ']') {
-            in_bracket = false;
-            continue;
-        }
-        if (!in_bracket) {
-            try result.append(alloc, c);
-        }
-    }
-
-    // 移除常见分辨率标记
-
-    const patterns = [_][]const u8{
-        "1080p", "720p",   "2160p",  "4K",
-        "x264",  "x265",   "HEVC",   "AVC",
-        "BDRip", "WEBRip", "BluRay",
-    };
-
-    for (patterns) |pattern| {
-        if (std.ascii.findIgnoreCase(result.items, pattern)) |idx| {
-            result.replaceRangeAssumeCapacity(idx, pattern.len, "");
-        }
-    }
-
-    const trimmed = std.mem.trim(u8, result.items, &std.ascii.whitespace);
-    return alloc.dupe(u8, trimmed);
-}
+/// 与搜索词共用相同的发布标签清洗规则。
+pub const cleanAnimeName = extractAnimeName;
 
 /// 应用自定义规则（从 config 读取）。
 ///

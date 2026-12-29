@@ -13,6 +13,7 @@ pub const current_cache_version: u32 = 2;
 /// - dst：目标目录内期望相对路径
 pub const CachedEpisodeInfo = struct {
     bangumi_sort: f64,
+    bangumi_ep: ?i32 = null,
     bangumi_name: []const u8,
     video_src: ?[]const u8,
     video_dst: ?[]const u8,

@@ -4,6 +4,7 @@ const api = @import("../services/api.zig");
 const cache = @import("../io/cache.zig");
 const config = @import("../io/config.zig");
 const filter = @import("../io/filter.zig");
+const media = @import("../io/media_kind.zig");
 const log = @import("../io/log.zig");
 const scan = @import("../io/scan.zig");
 
@@ -155,8 +156,28 @@ fn cachedManualTitle(data: *const cache.CacheData, key: []const u8, id: i32, use
 }
 
 fn llmLookupLabel(wi: WorkItem) []const u8 {
-    if (std.mem.eql(u8, wi.input_rel, ".")) return wi.search_term;
+    if (wi.season_filter != null or std.mem.eql(u8, wi.input_rel, ".")) return wi.search_term;
     return wi.input_rel;
+}
+
+/// 辅助识别可修正标题，但不能把第二季、电影或 OVA 悄悄改成另一部。
+fn constrainedTitle(alloc: std.mem.Allocator, wi: WorkItem, suggested: []const u8) !?[]const u8 {
+    const wanted = wi.season_filter orelse filter.detectSeasonNumber(wi.search_term);
+    const guessed = filter.detectSeasonNumber(suggested);
+    if (wanted != null and guessed != null and wanted != guessed) return null;
+    const kind = media.detect(wi.search_term);
+    const guessed_kind = media.detect(suggested);
+    if (kind != null and guessed_kind != null and kind != guessed_kind) return null;
+    var title: std.ArrayList(u8) = .empty;
+    defer title.deinit(alloc);
+    try title.appendSlice(alloc, suggested);
+    if (wanted != null and guessed == null) try title.print(alloc, " Season {d}", .{wanted.?});
+    if (kind != null and guessed_kind == null) try title.appendSlice(alloc, switch (kind.?) {
+        .movie => " Movie",
+        .ova => " OVA",
+        .tv => " TV",
+    });
+    return try title.toOwnedSlice(alloc);
 }
 
 fn getOrExtractLlmName(
@@ -169,7 +190,12 @@ fn getOrExtractLlmName(
     if (llm_name_map.get(wi.key)) |cached| return cached;
 
     const label = llmLookupLabel(wi);
-    const name = (try remote.llm.extractAnimeNameWithLLM(io, alloc, label)) orelse return null;
+    const suggestion = (try remote.llm.extractAnimeNameWithLLM(io, alloc, label)) orelse return null;
+    defer alloc.free(suggestion);
+    const name = (try constrainedTitle(alloc, wi, suggestion)) orelse {
+        log.warn("LLM 建议与目录的季度或片种冲突，忽略该建议。\n", .{});
+        return null;
+    };
     errdefer alloc.free(name);
     const key = try alloc.dupe(u8, wi.key);
     errdefer alloc.free(key);
@@ -218,7 +244,7 @@ fn resolveWithApi(
         return .{ .season = season, .source = .manual };
     }
 
-    if (cache_data.work_items.get(wi.key)) |entry| {
+    if (if (cfg.rematch) null else cache_data.work_items.get(wi.key)) |entry| {
         if ((entry.use_cn == null or entry.use_cn == cfg.use_cn) and
             (entry.search_term.len == 0 or std.mem.eql(u8, wi.search_term, entry.search_term)))
         {
@@ -349,7 +375,7 @@ fn makeWorkItem(alloc: std.mem.Allocator, search_term: []const u8) !WorkItem {
         .output_rel = try alloc.dupe(u8, "Demo/Output"),
         .search_term = try alloc.dupe(u8, search_term),
         .season_filter = null,
-        .treat_unmarked_as_s1 = false,
+        .include_unmarked = false,
         .series_hint = null,
     };
 }
@@ -534,4 +560,40 @@ test "manual subject ID overrides a stale match without replacing the automatic 
     try t.expectEqual(ResolveSource.cache, restored.source.?);
     try t.expectEqual(7, restored.season.?.id);
     try t.expectEqualStrings("旧名称", restored.season.?.name);
+}
+
+test "LLM aliases cannot silently drop or change an explicit sequel or media kind" {
+    const t = std.testing;
+    const wi = try makeWorkItem(t.allocator, "星之旅 Season 2 OVA");
+    defer wi.deinit(t.allocator);
+    const term = (try constrainedTitle(t.allocator, wi, "Star Journey")).?;
+    defer t.allocator.free(term);
+    try t.expectEqualStrings("Star Journey Season 2 OVA", term);
+    try t.expect(try constrainedTitle(t.allocator, wi, "Star Journey Season 3") == null);
+    try t.expect(try constrainedTitle(t.allocator, wi, "Star Journey Movie") == null);
+}
+
+test "rematch bypasses a stale automatic mapping without losing it on a miss" {
+    const t = std.testing;
+    const alloc = t.allocator;
+    var cfg = testConfig();
+    cfg.rematch = true;
+    var data = cache.CacheData.init(alloc);
+    defer data.deinit(alloc);
+    var llm_names = LlmNameMap.init(alloc);
+    defer deinitLlmNameMap(alloc, &llm_names);
+    const item = try makeWorkItem(alloc, "Rematch");
+    defer item.deinit(alloc);
+    try upsertWorkItemCacheEntry(alloc, &data, item, 7, "Old", true);
+    const NoMatch = struct {
+        const getSeasonById = StubApi.getSeasonById;
+        const llm = StubApi.llm;
+        fn getSeason(_: std.Io, _: std.mem.Allocator, _: []const u8, _: bool) anyerror!?api.Season {
+            return null;
+        }
+    };
+    var result = try resolveWithApi(t.io, alloc, cfg, item, &data, &llm_names, NoMatch);
+    defer result.deinit(alloc);
+    try t.expectEqual(ResolveFailure.unresolved, result.failure.?);
+    try t.expectEqual(7, data.work_items.get(item.key).?.bangumi_season_id);
 }

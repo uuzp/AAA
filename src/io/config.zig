@@ -5,6 +5,7 @@ const std = @import("std");
 pub const AppConfig = struct {
     dry_run: bool = false,
     offline: bool = false,
+    rematch: bool = false,
     export_path: ?[]const u8 = null,
     overrides: @import("overrides.zig").Overrides = .{},
     base: []const u8, // 源目录
@@ -40,8 +41,16 @@ pub const CliOptions = struct {
     config_path: []const u8 = default_config_path,
     dry_run: bool = false,
     offline: bool = false,
+    rematch: bool = false,
     export_path: ?[]const u8 = null,
     overrides_path: ?[]const u8 = null,
+
+    pub fn applyRuntime(self: CliOptions, cfg: *AppConfig) void {
+        cfg.dry_run = self.dry_run;
+        cfg.offline = self.offline;
+        cfg.rematch = self.rematch;
+        cfg.export_path = self.export_path;
+    }
 };
 
 pub const default_config_path = "config.toml";
@@ -205,7 +214,7 @@ fn getDefault(alloc: std.mem.Allocator, env_key: []const u8) !AppConfig {
     return cfg;
 }
 
-/// 预览和纠错选项可以放在配置路径之前或之后。
+/// 预览、纠错和重新匹配选项可以放在配置路径之前或之后。
 pub fn parseCliOptions(args: []const [:0]const u8) !CliOptions {
     var options: CliOptions = .{};
     var has_config = false;
@@ -217,7 +226,13 @@ pub fn parseCliOptions(args: []const [:0]const u8) !CliOptions {
             options.dry_run = true;
             continue;
         }
+        if (std.mem.eql(u8, arg, "--rematch")) {
+            if (options.offline) return error.IncompatibleOptions;
+            options.rematch = true;
+            continue;
+        }
         if (std.mem.eql(u8, arg, "--offline")) {
+            if (options.rematch) return error.IncompatibleOptions;
             options.offline = true;
             continue;
         }
@@ -572,4 +587,15 @@ test "offline is independent; exporting corrections always previews" {
     try t.expectEqualStrings("old.json", export_cli.overrides_path.?);
     try t.expectError(error.MissingExportPath, parseCliOptions(&.{ "aaa", "--export-overrides", "-n" }));
     try t.expectError(error.UnexpectedArgument, parseCliOptions(&.{ "aaa", "--export-overrides", "a", "--export-overrides", "b" }));
+}
+
+test "rematch combines with preview but never with offline mode" {
+    const t = std.testing;
+    const cli = try parseCliOptions(&.{ "aaa", "--rematch", "-n" });
+    var cfg = try defaultConfig(t.allocator);
+    defer deinit(&cfg, t.allocator);
+    cli.applyRuntime(&cfg);
+    try t.expect(cfg.rematch and cfg.dry_run and !cfg.offline);
+    try t.expectError(error.IncompatibleOptions, parseCliOptions(&.{ "aaa", "--offline", "--rematch" }));
+    try t.expectError(error.IncompatibleOptions, parseCliOptions(&.{ "aaa", "--rematch", "--offline" }));
 }

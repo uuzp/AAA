@@ -8,6 +8,8 @@ const log = @import("../io/log.zig");
 const api = @import("../services/api.zig");
 const cache = @import("../io/cache.zig");
 const scan = @import("../io/scan.zig");
+const media = @import("../io/media_kind.zig");
+const filter = @import("../io/filter.zig");
 const link = @import("../io/link.zig");
 const Template = @import("../io/template.zig").Template;
 const rename = @import("../io/rename.zig");
@@ -46,7 +48,7 @@ pub fn run(io: std.Io, alloc: Allocator, cfg: config.AppConfig) !void {
         alloc.free(top_folders);
     }
     if (top_folders.len == 0) log.warn("目录下没有找到任何文件夹: {s}\n", .{cfg.base});
-    const items = try scan.buildWorkItems(io, alloc, cfg.base, top_folders, cfg.filter_custom_rules);
+    const items = try scan.buildWorkItems(io, alloc, cfg.base, top_folders, cfg.filter_custom_rules, cfg.special_folders);
     defer {
         for (items) |wi| wi.deinit(alloc);
         alloc.free(items);
@@ -114,7 +116,7 @@ fn cachedEpisodes(alloc: Allocator, season: cache.CachedSeasonInfo) !api.Episode
     errdefer api.deinitEpisodeList(alloc, &list);
     var it = season.episodes.valueIterator();
     while (it.next()) |ep| {
-        list.appendAssumeCapacity(.{ .sort = ep.bangumi_sort, .name = try alloc.dupe(u8, ep.bangumi_name) });
+        list.appendAssumeCapacity(.{ .sort = ep.bangumi_sort, .number = ep.bangumi_ep, .name = try alloc.dupe(u8, ep.bangumi_name) });
     }
     std.sort.block(api.Episode, list.items, {}, struct {
         fn less(_: void, a: api.Episode, b: api.Episode) bool {
@@ -151,10 +153,10 @@ fn offlineEpisodes(alloc: Allocator, use_cn: bool, id: i32, cached: ?cache.Cache
     return null;
 }
 
-fn loadEpisodeList(io: std.Io, alloc: Allocator, use_cn: bool, id: i32, cached: ?cache.CachedSeasonInfo, files: []const scan.LocalFileInfo, comptime fetch: anytype) !?EpisodeResult {
+fn loadEpisodeList(io: std.Io, alloc: Allocator, use_cn: bool, id: i32, cached: ?cache.CachedSeasonInfo, files: []const scan.LocalFileInfo, refresh: bool, comptime fetch: anytype) !?EpisodeResult {
     const now = std.Io.Timestamp.now(io, .real).toSeconds();
     if (cached) |season| {
-        if (try reusable(alloc, season, files, use_cn, now)) {
+        if (!refresh and try reusable(alloc, season, files, use_cn, now)) {
             log.info("本地文件未变，复用近期剧集信息 (ID={d})\n", .{id});
             return .{ .list = try cachedEpisodes(alloc, season), .fetched_at = season.fetched_at };
         }
@@ -186,7 +188,7 @@ fn processOneWorkItem(
     missing: *MissingSummary,
     tpl: ?*Template,
 ) !void {
-    var files = try scan.scanLocalFiles(io, alloc, cfg.base, wi.input_rel, wi.season_filter, wi.treat_unmarked_as_s1, wi.series_hint);
+    var files = try scan.scanWorkItem(io, alloc, cfg.base, wi, cfg.special_folders);
     defer {
         for (files.items) |f| f.deinit(alloc);
         files.deinit(alloc);
@@ -200,26 +202,29 @@ fn processOneWorkItem(
     }.less);
     const season = resolved orelse {
         try requireNoManualEpisodes(files.items);
-        if (cfg.offline) return;
+        if (cfg.offline or cfg.rematch) return;
         return link.writeFiles(io, alloc, cfg.anime, wi.output_rel, files.items, null, summary);
     };
     const folder = try util.sanitizeFilename(alloc, season.name);
     defer alloc.free(folder);
 
-    // 同一份扫描结果按用途分组；特典目录中的 OP/ED/PV 只原名链接，不能占正片集号。
+    // 特典目录按配置走 SP 流程。混在正片里的花絮、片头和其它片种只原名链接，
+    // 不能抢占正片的集号，也不能参加按顺序补缺。
     var regular: std.ArrayList(scan.LocalFileInfo) = .empty;
     defer regular.deinit(alloc);
     var extras: std.ArrayList(scan.LocalFileInfo) = .empty;
     defer extras.deinit(alloc);
-    const main_files = if (cfg.special_folders.len == 0) files.items else blk: {
-        for (files.items) |file| {
-            if (inSpecialFolder(file.rel_path, cfg.special_folders)) {
-                try extras.append(alloc, file);
-            } else try regular.append(alloc, file);
-        }
-        break :blk regular.items;
-    };
-
+    var unchanged: std.ArrayList(scan.LocalFileInfo) = .empty;
+    defer unchanged.deinit(alloc);
+    const kind = media.detect(wi.search_term) orelse media.detect(season.platform) orelse media.detect(season.name) orelse .tv;
+    for (files.items) |file| {
+        if (scan.inSpecialFolder(file.rel_path, cfg.special_folders)) {
+            try extras.append(alloc, file);
+        } else if (keepOriginal(file, kind, wi.season_filter)) {
+            try unchanged.append(alloc, file);
+        } else try regular.append(alloc, file);
+    }
+    const main_files = regular.items;
     var info: ?cache.CachedSeasonInfo = null;
     if (main_files.len > 0) {
         var buf: [32]u8 = undefined;
@@ -231,7 +236,7 @@ fn processOneWorkItem(
         else if (cfg.offline)
             try offlineEpisodes(alloc, cfg.use_cn, season.id, cached)
         else
-            try loadEpisodeList(io, alloc, cfg.use_cn, season.id, cached, main_files, api.getEpisodes);
+            try loadEpisodeList(io, alloc, cfg.use_cn, season.id, cached, main_files, cfg.rematch, api.getEpisodes);
         if (list) |eps| {
             var episodes = eps.list;
             defer api.deinitEpisodeList(alloc, &episodes);
@@ -256,12 +261,18 @@ fn processOneWorkItem(
             try link.writeFiles(io, alloc, cfg.anime, folder, extras.items, special, summary);
         }
     }
+    if (unchanged.items.len != 0) {
+        log.info("保留 {d} 个附加文件或季号不明文件的原名，不参与正片匹配。\n", .{unchanged.items.len});
+        try link.writeFiles(io, alloc, cfg.anime, folder, unchanged.items, null, summary);
+    }
     if (tpl) |template| try template.record(alloc, wi.key, season.id, info, special);
 }
 
-fn inSpecialFolder(rel: []const u8, folders: []const []const u8) bool {
-    const end = std.mem.findScalar(u8, rel, Dir.path.sep) orelse return false;
-    for (folders) |name| if (pathEquals(rel[0..end], name)) return true;
+fn keepOriginal(file: scan.LocalFileInfo, kind: media.Kind, season_filter: ?u8) bool {
+    if (file.manual_episode != null) return false;
+    if ((season_filter orelse 1) > 1 and filter.detectSeasonNumber(Dir.path.basename(file.rel_path)) == null) return true;
+    if (media.isBonus(file.rel_path) or media.isSpecial(file.rel_path)) return true;
+    if (media.detect(file.rel_path)) |local_kind| return local_kind != kind;
     return false;
 }
 
@@ -461,11 +472,11 @@ test "network failure falls back to sorted episode metadata without borrowing ca
     try eps.append(alloc, .{ .sort = 1, .name = "one" });
     var cached = try cache.buildTempSeasonInfoForRename(alloc, 99, "Show", eps, &.{}, &util.default_video_exts, &util.default_subtitle_exts, "E");
     defer cached.deinit(alloc);
-    var list = (try loadEpisodeList(t.io, alloc, true, 99, cached, &.{}, offline.fetch)).?.list;
+    var list = (try loadEpisodeList(t.io, alloc, true, 99, cached, &.{}, false, offline.fetch)).?.list;
     defer api.deinitEpisodeList(alloc, &list);
     try t.expectEqualStrings("one", list.items[0].name);
     try t.expectEqualStrings("two", list.items[1].name);
-    try t.expect((try loadEpisodeList(t.io, alloc, true, 99, null, &.{}, offline.fetch)) == null);
+    try t.expect((try loadEpisodeList(t.io, alloc, true, 99, null, &.{}, false, offline.fetch)) == null);
 }
 
 test "episode reuse requires identical files, language and a recent successful refresh" {
@@ -646,4 +657,16 @@ test "split sources only report episodes missing from every folder of the same s
     try t.expectEqual(3, summary.checked);
     try t.expectEqual(1, summary.groups.count());
     try t.expectEqualSlices(f64, &.{ 2, 2.5, 3 }, summary.groups.get(42).?.items);
+}
+
+test "bonus clips and mixed-in films cannot occupy regular episodes" {
+    const t = std.testing;
+    for ([_][]const u8{ "NCED01.mkv", "Show OP 2.mp4", "Show.PV01.mp4", "SP02.mkv", "Show.S00E01.mkv", "Show OVA 1.mkv", "剧场版 作品.mp4" }) |name| {
+        var file: scan.LocalFileInfo = .{ .name_only = Dir.path.stem(name), .rel_path = name, .full_path = name, .ext = Dir.path.extension(name) };
+        try t.expect(keepOriginal(file, .tv, null));
+        file.manual_episode = 1;
+        try t.expect(!keepOriginal(file, .tv, null));
+    }
+    const regular: scan.LocalFileInfo = .{ .name_only = "S02E01", .rel_path = "S02E01.mkv", .full_path = "", .ext = ".mkv" };
+    try t.expect(!keepOriginal(regular, .tv, 2));
 }

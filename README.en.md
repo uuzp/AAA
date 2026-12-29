@@ -79,6 +79,14 @@ Alternatively, copy [overrides.example.json](overrides.example.json) and use exa
 
 Folders sharing a Bangumi subject ID use the same episode list and keep separate file mappings. Missing episodes are regular entries without a matched video in any of those folders, including subtitle-only entries and potentially unaired episodes. Specials are excluded. Items without usable episode metadata are reported separately.
 
+## Recognition and re-matching
+
+AAA recognizes release tags and season labels such as `S02`, `2nd Season`, `第二季` and `第２期`. Season, movie and OVA subdirectories are handled separately without losing loose files in the parent. Configured special folders take precedence. Opening/ending clips, trailers and mixed-in specials keep their names rather than filling regular episodes.
+
+Candidate selection compares Chinese, original and alternative titles, respecting explicit season and media type even on a second search with a simplified title. Run `aaa --rematch --dry-run` to bypass automatic subject mappings and refresh episode information without changing the library or cache. Remove `--dry-run` to apply. This cannot be combined with `--offline`. Manual IDs still take precedence. A failed rematch skips that item without discarding its old mapping.
+
+Season-local episode numbers (`ep`) can map to series-wide numbers (`sort`), e.g. S02E01 → E29. Output, overrides and missing-episode reports use the latter. Without explicit metadata, offsets are inferred only for complete consecutive seasons. Ranges and ambiguous or isolated out-of-range numbers stay unchanged. When multiple encodes exist, matching sidecar subtitles help select a version. Other versions and ambiguous subtitles retain their original names.
+
 ## LLM (optional)
 
 If automatic parsing is uncertain, AAA can call OpenRouter's Chat Completions API to help extract or validate series names. To enable this, set the `OPENROUTER_API_KEY` environment variable before running.

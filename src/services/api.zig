@@ -1,6 +1,7 @@
 const std = @import("std");
 const log = @import("../io/log.zig");
 const filter = @import("../io/filter.zig");
+const media = @import("../io/media_kind.zig");
 
 pub const BangumiOptions = struct {
     user_agent: ?[]const u8 = null,
@@ -317,6 +318,8 @@ pub const Season = struct {
 /// 单集信息（sort 为集号/排序，可能是小数）。
 pub const Episode = struct {
     sort: f64,
+    // Bangumi 的 ep 是季内集号，sort 可能是全集编号（如 29 或 11.5）。
+    number: ?i32 = null,
     name: []const u8,
 };
 
@@ -333,7 +336,7 @@ pub const EpisodeData = struct {
 pub fn buildSearchRequestBody(alloc: std.mem.Allocator, keyword: []const u8) ![]u8 {
     return std.json.Stringify.valueAlloc(alloc, .{
         .keyword = keyword,
-        .sort = "rank",
+        .sort = "match",
         .filter = .{ .type = .{2} },
     }, .{});
 }
@@ -421,128 +424,186 @@ fn parseSubjectById(alloc: std.mem.Allocator, body: []const u8, id: i32, use_cn:
     return try seasonFromSubject(alloc, subject, use_cn) orelse error.InvalidBangumiSubject;
 }
 
-/// 通过 Bangumi 搜索获取一个最匹配的 Season。
-///
-/// - term：搜索关键词（建议包含季信息，如 "Season 2"/"S2"）
-/// - use_cn：优先使用 name_cn（若存在且非空）
-///
-/// 返回：
-/// - null：未找到合适结果
-/// - Season：其 name/platform 为 owned slice，调用方必须 `deinitSeason`
+/// 返回的 Season 由调用方释放。没有相关候选时返回 null，不用排行榜首项兜底。
 pub fn getSeason(io: std.Io, alloc: std.mem.Allocator, term: []const u8, use_cn: bool) !?Season {
-    const url = "https://api.bgm.tv/v0/search/subjects";
-    const request_body = try buildSearchRequestBody(alloc, term);
-    defer alloc.free(request_body);
-
-    log.print("    [API] 请求 URL: {s}\n", .{url});
-
     var client = std.http.Client{ .io = io, .allocator = alloc };
     defer client.deinit();
-    const body = fetchBangumi(&client, url, request_body) catch |err| {
-        log.print("    [API] 请求失败: {}\n", .{err});
-        return err;
-    };
-    defer alloc.free(body);
-    log.print("    [API] 响应长度: {} 字节\n", .{body.len});
-    var parsed = std.json.parseFromSlice(std.json.Value, alloc, body, .{}) catch |err| {
-        log.print("    [API] JSON 解析失败: {}\n", .{err});
-        return err;
-    };
-    defer parsed.deinit();
-    log.print("    [API] JSON 解析成功\n", .{});
+    return searchSeason(alloc, term, use_cn, &client, fetchBangumi);
+}
 
-    const root = parsed.value;
-    const root_obj = switch (root) {
-        .object => |o| o,
-        else => {
-            log.print("    [API] 响应不是 JSON 对象\n", .{});
-            return null;
-        },
-    };
+fn searchSeason(alloc: std.mem.Allocator, term: []const u8, use_cn: bool, client: anytype, comptime fetch: anytype) !?Season {
+    const query = try Title.init(alloc, term);
+    defer query.deinit(alloc);
+    if (query.key.len == 0) return null;
 
-    // 新 API 返回的是 {data: [...], total: N} 格式
-    const data_node = root_obj.get("data") orelse {
-        log.print("    [API] 响应中没有 'data' 字段\n", .{});
-        return null;
-    };
-    const data_array = switch (data_node) {
-        .array => |a| a,
-        else => {
-            log.print("    [API] 'data' 字段不是数组\n", .{});
-            return null;
-        },
-    };
-    if (data_array.items.len == 0) {
-        log.print("    [API] 搜索结果为空\n", .{});
-        return null;
+    // 仅在有效响应没有匹配项时，用去季号、片种的标题检索一次。两次都按原查询筛选。
+    for ([_][]const u8{ term, query.base }, 0..) |keyword, i| {
+        if (i == 1) {
+            if (keyword.len == 0 or std.mem.eql(u8, term, keyword)) break;
+            log.info("未命中指定季度或片种，使用基础标题再查一次: {s}\n", .{keyword});
+        }
+        const payload = try buildSearchRequestBody(alloc, keyword);
+        defer alloc.free(payload);
+        const body = try fetch(client, "https://api.bgm.tv/v0/search/subjects", payload);
+        defer alloc.free(body);
+        if (try selectSeason(alloc, query, body, use_cn)) |season| return season;
     }
-    log.print("    [API] 找到 {} 个搜索结果\n", .{data_array.items.len});
+    return null;
+}
 
-    // 智能选择：优先选择 TV 动画且有集数的结果，并尽量匹配查询里的季信息
-    const desired_season: u8 = filter.detectSeasonNumber(term) orelse 1;
-    var best_match: ?std.json.ObjectMap = null;
-    var best_score: i32 = -1;
+const Title = struct {
+    key: []const u8,
+    base: []const u8,
+    season: ?u8,
+    kind: ?media.Kind,
 
-    for (data_array.items) |item| {
-        const obj = switch (item) {
-            .object => |o| o,
-            else => continue,
+    fn deinit(self: Title, alloc: std.mem.Allocator) void {
+        alloc.free(self.key);
+        if (self.season != null or self.kind != null) alloc.free(self.base);
+    }
+
+    fn init(alloc: std.mem.Allocator, raw: []const u8) !Title {
+        const season = filter.detectSeasonNumber(raw);
+        const kind = media.detect(raw);
+        const no_season = if (season != null) try filter.seasonBase(alloc, raw) else raw;
+        defer if (season != null and kind != null) alloc.free(no_season);
+        const base = if (kind != null) try media.base(alloc, no_season) else no_season;
+        errdefer if (season != null or kind != null) alloc.free(base);
+
+        // 比较时忽略常用中日英文标点、全角空格、英文大小写及全角英数字差异。
+        var key = try std.ArrayList(u8).initCapacity(alloc, base.len);
+        defer key.deinit(alloc);
+        var it = (try std.unicode.Utf8View.init(base)).iterator();
+        while (it.nextCodepointSlice()) |bytes| {
+            const cp = std.unicode.utf8Decode(bytes) catch unreachable;
+            switch (cp) {
+                0...127, 0xff01...0xff5e => {
+                    const c: u8 = @intCast(if (cp > 127) cp - 0xfee0 else cp);
+                    if (std.ascii.isAlphanumeric(c)) key.appendAssumeCapacity(std.ascii.toLower(c));
+                },
+                '×', '·', '・', 0x2000...0x206f, 0x3000...0x3003, 0x3008...0x301f => {},
+                else => key.appendSliceAssumeCapacity(bytes),
+            }
+        }
+        return .{ .key = try key.toOwnedSlice(alloc), .base = base, .season = season, .kind = kind };
+    }
+};
+
+fn stringField(obj: std.json.ObjectMap, name: []const u8) []const u8 {
+    return valueAsString(obj.get(name) orelse return "") orelse "";
+}
+
+/// 仅当查询基础标题完整匹配时才把候选尾部的 II / 2 等视作弱季号，保留《86》等数字标题。
+fn sequelSuffix(key: []const u8, query: []const u8) ?u8 {
+    if (!std.mem.startsWith(u8, key, query) or key.len == query.len) return null;
+    const suffix = key[query.len..];
+    const roman = [_][]const u8{ "ii", "iii", "iv", "v", "vi", "vii", "viii", "ix", "x" };
+    for (roman, 2..) |numeral, n| if (std.mem.eql(u8, suffix, numeral)) return @intCast(n);
+    if (suffix.len > 2 or std.mem.findNone(u8, suffix, "0123456789") != null) return null;
+    const number = std.fmt.parseInt(u8, suffix, 10) catch return null;
+    return if (number > 0) number else null;
+}
+
+const Candidate = struct {
+    score: i32 = 0,
+    season: ?u8 = null,
+    inferred_season: ?u8 = null,
+    kind: ?media.Kind = null,
+
+    fn consider(self: *Candidate, alloc: std.mem.Allocator, query: Title, text: []const u8, alias: bool) !void {
+        if (text.len == 0) return;
+        const title = try Title.init(alloc, text);
+        defer title.deinit(alloc);
+        const suffix = if (title.season == null) sequelSuffix(title.key, query.key) else null;
+        const shorter, const longer = if (title.key.len < query.key.len)
+            .{ title.key, query.key }
+        else
+            .{ query.key, title.key };
+        // 正式名称或别名完全相等，优先于附带副标题的前缀匹配。短词不放宽。
+        const relevance: i32 = if (std.mem.eql(u8, title.key, query.key))
+            100
+        else if (suffix != null)
+            95
+        else if (query.kind != null and query.key.len >= 4 and std.mem.startsWith(u8, title.key, query.key))
+            70
+        else if (shorter.len >= 4 and shorter.len >= longer.len / 2 and std.mem.startsWith(u8, longer, shorter))
+            65
+        else
+            0;
+        if (alias and relevance == 0) return;
+        // 季度可能只标在日文原名，按正式标题、相关别名的顺序补充信息。
+        if (self.season == null) self.season = title.season;
+        if (self.inferred_season == null) self.inferred_season = suffix;
+        if (self.kind == null) self.kind = title.kind;
+        self.score = @max(self.score, relevance - @as(i32, if (alias) 4 else 0));
+    }
+
+    fn aliases(self: *Candidate, alloc: std.mem.Allocator, query: Title, value: std.json.Value) !void {
+        if (value == .string) return self.consider(alloc, query, value.string, true);
+        if (value != .array) return;
+        for (value.array.items) |entry| {
+            const text = switch (entry) {
+                .string => |s| s,
+                .object => |o| stringField(o, "v"),
+                else => continue,
+            };
+            try self.consider(alloc, query, text, true);
+        }
+    }
+};
+
+fn candidateScore(alloc: std.mem.Allocator, query: Title, obj: std.json.ObjectMap) !?i32 {
+    const id = obj.get("id") orelse return null;
+    if (id != .integer or id.integer <= 0 or id.integer > std.math.maxInt(i32)) return null;
+    if (obj.get("type")) |t| if (t != .integer or t.integer != 2) return null;
+    const original = stringField(obj, "name");
+    if (std.mem.trim(u8, original, &std.ascii.whitespace).len == 0) return null;
+
+    var candidate: Candidate = .{ .kind = media.detect(stringField(obj, "platform")) };
+    try candidate.consider(alloc, query, stringField(obj, "name_cn"), false);
+    try candidate.consider(alloc, query, original, false);
+    for ([_][]const u8{ "aliases", "alias", "name_en" }) |field| {
+        if (obj.get(field)) |v| try candidate.aliases(alloc, query, v);
+    }
+    if (obj.get("infobox")) |info| {
+        if (info == .array) for (info.array.items) |row| {
+            if (row != .object) continue;
+            const key = stringField(row.object, "key");
+            if (!std.mem.eql(u8, key, "别名") and !std.mem.eql(u8, key, "別名")) continue;
+            try candidate.aliases(alloc, query, row.object.get("value") orelse continue);
         };
+    }
+    if (candidate.score == 0) return null;
+    const season = candidate.season orelse candidate.inferred_season orelse 1;
+    if (query.season != null and query.season != season) return null;
+    if (query.kind != null and query.kind != candidate.kind) return null;
+    if (query.season == null and season != 1) candidate.score -= 40;
+    if (query.kind == null and candidate.kind == .tv) candidate.score += 2;
+    if (query.kind == null and (candidate.kind == .ova or candidate.kind == .movie)) candidate.score -= 10;
+    if (obj.get("eps")) |eps| if ((valueAsI64(eps) orelse 0) > 0) {
+        candidate.score += 1;
+    };
+    return candidate.score;
+}
 
-        var score: i32 = 0;
+fn selectSeason(alloc: std.mem.Allocator, query: Title, body: []const u8, use_cn: bool) !?Season {
+    var parsed = try std.json.parseFromSlice(std.json.Value, alloc, body, .{});
+    defer parsed.deinit();
+    if (parsed.value != .object) return error.InvalidBangumiSearch;
+    const data = parsed.value.object.get("data") orelse return error.InvalidBangumiSearch;
+    if (data != .array) return error.InvalidBangumiSearch;
 
-        // 季度匹配（避免同名第二季/续作被误选）
-        const cand_name_v = obj.get("name") orelse null;
-        const cand_name_cn_v = obj.get("name_cn") orelse null;
-        const cand_name = if (cand_name_v) |v| valueAsString(v) orelse "" else "";
-        const cand_name_cn = if (cand_name_cn_v) |v| valueAsString(v) orelse "" else "";
-        const cand_title: []const u8 = if (cand_name_cn.len > 0) cand_name_cn else cand_name;
-        const cand_season: u8 = filter.detectSeasonNumber(cand_title) orelse 1;
-        if (cand_season == desired_season) {
-            score += 15;
-        } else {
-            // 不匹配就扣分，但不要扣太狠（避免搜索词确实更像第二季时被完全压制）
-            score -= 10;
-        }
-
-        // 优先 TV 类型 (+20分)
-        if (obj.get("platform")) |platform_val| {
-            if (valueAsString(platform_val)) |platform| {
-                if (std.mem.eql(u8, platform, "TV")) score += 20;
-            }
-        }
-
-        // 有集数的 (+10分)
-        if (obj.get("eps")) |eps_val| {
-            if (valueAsI64(eps_val)) |eps| {
-                if (eps > 0) score += 10;
-            }
-        }
-
-        // 有评分的 (+5分)
-        if (obj.get("rating")) |rating_val| {
-            if (rating_val == .object) score += 5;
-        }
-
-        // 不是锁定或 NSFW 的 (+3分)
-        if (obj.get("locked")) |locked_val| {
-            if (locked_val == .bool and locked_val.bool == false) score += 3;
-        }
-
-        if (score > best_score) {
-            best_score = score;
-            best_match = obj;
+    var best: ?std.json.ObjectMap = null;
+    var highest: i32 = 0;
+    for (data.array.items) |item| {
+        if (item != .object) continue;
+        const score = try candidateScore(alloc, query, item.object) orelse continue;
+        if (score > highest) {
+            best = item.object;
+            highest = score;
         }
     }
-
-    // 如果没有找到好的匹配，使用第一个结果
-    const selected = best_match orelse switch (data_array.items[0]) {
-        .object => |o| o,
-        else => return null,
-    };
-
-    log.print("    [API] 选择最佳匹配（得分: {}）\n", .{best_score});
-    return seasonFromSubject(alloc, selected, use_cn);
+    return seasonFromSubject(alloc, best orelse return null, use_cn);
 }
 
 /// 搜索和条目详情共用语言选择与字段解析，返回值不借用 JSON 内存。
@@ -588,6 +649,100 @@ fn seasonFromSubject(alloc: std.mem.Allocator, selected: std.json.ObjectMap, use
         .eps = eps_count,
         .score = rating_score,
     };
+}
+
+fn expectSelection(term: []const u8, body: []const u8, expected: ?i32) !void {
+    const alloc = std.testing.allocator;
+    const query = try Title.init(alloc, term);
+    defer query.deinit(alloc);
+    const result = try selectSeason(alloc, query, body, true);
+    defer if (result) |season| deinitSeason(alloc, season);
+    try std.testing.expectEqual(expected, if (result) |s| s.id else null);
+}
+
+test "Bangumi search: title relevance beats TV popularity and rejects unrelated results" {
+    const body =
+        \\{"data":[
+        \\ {"id":1,"name":"Unrelated","platform":"TV","rating":{"score":9.9},"eps":24},
+        \\ {"id":2,"name":"BLUE-LOCK","name_cn":"蓝色监狱","platform":"Web",
+        \\  "aliases":["Bluelock Anime"],"infobox":[{"key":"别名","value":[{"v":"藍色監獄"}]}]},
+        \\ {"id":3,"name":"BLUE LOCK EXTRA","platform":"TV","eps":12},
+        \\ {"id":4,"type":1,"name":"蓝色监狱","platform":"TV","eps":12}
+        \\]}
+    ;
+    for ([_][]const u8{ "Ｂｌｕｅ．ＬＯＣＫ", "蓝色监狱", "Bluelock Anime", "藍色監獄" }) |term| {
+        try expectSelection(term, body, 2);
+    }
+    try expectSelection("Other show", body, null);
+    try expectSelection("LO", body, null);
+}
+
+test "Bangumi search: explicit season never falls back to first, other or unmarked seasons" {
+    const body =
+        \\{"data":[
+        \\ {"id":3,"name":"星之旅 第三季","platform":"TV","eps":12},
+        \\ {"id":1,"name":"星之旅","platform":"TV","eps":24},
+        \\ {"id":2,"name":"星の旅 第2期","name_cn":"星之旅","platform":"Web"},
+        \\ {"id":4,"name":"Demo II"},{"id":5,"name":"另一个作品 第二季"}
+        \\]}
+    ;
+    try expectSelection("星之旅 Season 2", body, 2);
+    try expectSelection("星之旅 S04", body, null);
+    try expectSelection("星之旅", body, 1);
+    try expectSelection("星之旅 S01", body, 1);
+    try expectSelection("Demo S2", body, 4);
+    try expectSelection("Demo S1", body, null);
+    try expectSelection("86",
+        \\{"data":[{"id":5,"name":"86"}]}
+    , 5);
+}
+
+test "Bangumi search: media type constrains both platform and title matches" {
+    const body =
+        \\{"data":[
+        \\ {"id":1,"name":"氷菓","name_cn":"冰菓","platform":"TV","eps":22},
+        \\ {"id":111762,"name":"氷菓 持つべきものは","name_cn":"冰菓 应该持有之物","platform":"OVA"},
+        \\ {"id":3,"name":"劇場版 氷菓","name_cn":"冰菓","platform":"剧场版"},
+        \\ {"id":4,"name":"作品 OAD","platform":"Web"}
+        \\]}
+    ;
+    for ([_][]const u8{ "冰菓 OAD", "冰菓 OVA" }) |term| try expectSelection(term, body, 111762);
+    for ([_][]const u8{ "冰菓 The Movie", "冰菓 電影", "映画 氷菓", "剧场版 冰菓" }) |term| {
+        try expectSelection(term, body, 3);
+    }
+    try expectSelection("冰菓 TV", body, 1);
+    try expectSelection("冰菓", body, 1);
+    try expectSelection("作品 OVA", body, 4);
+    try expectSelection("作品 Movie", body, null);
+}
+
+test "Bangumi search: retry stripped keyword once, never retry errors or drop original constraints" {
+    const t = std.testing;
+    const Mock = struct {
+        calls: usize = 0,
+        fail: bool = false,
+
+        fn fetch(self: *@This(), _: []const u8, payload: []const u8) ![]u8 {
+            self.calls += 1;
+            if (self.fail) return error.NetworkDown;
+            const request = try std.json.parseFromSlice(struct { keyword: []const u8 }, t.allocator, payload, .{ .ignore_unknown_fields = true });
+            defer request.deinit();
+            try t.expectEqualStrings(if (self.calls == 1) "Demo S2 OVA" else "Demo", request.value.keyword);
+            return t.allocator.dupe(u8, if (self.calls == 1)
+                \\{"data":[{"id":1,"name":"Demo OVA"}]}
+            else
+                \\{"data":[{"id":1,"name":"Demo OVA"},{"id":2,"name":"Demo S2","platform":"TV"},{"id":3,"name":"Demo 第二季","platform":"OVA"}]}
+            );
+        }
+    };
+    var mock: Mock = .{};
+    const season = (try searchSeason(t.allocator, "Demo S2 OVA", true, &mock, Mock.fetch)).?;
+    defer deinitSeason(t.allocator, season);
+    try t.expectEqual(3, season.id);
+    try t.expectEqual(2, mock.calls);
+    mock = .{ .fail = true };
+    try t.expectError(error.NetworkDown, searchSeason(t.allocator, "Demo S2 OVA", true, &mock, Mock.fetch));
+    try t.expectEqual(1, mock.calls);
 }
 
 test "manual subject ID: check identity and animation type, prefer Chinese with original fallback" {
@@ -703,7 +858,7 @@ fn parseEpisodesResponsePage(
         const type_i64 = valueAsI64(type_val) orelse continue;
         const ep_i64 = valueAsI64(ep_val) orelse continue;
         if (type_i64 != episode_type) continue;
-        if (ep_i64 < min_ep) continue;
+        if (ep_i64 < min_ep or ep_i64 > std.math.maxInt(i32)) continue;
 
         const sort_val = ep_obj.get("sort") orelse continue;
         const name_val_v = ep_obj.get("name") orelse continue;
@@ -716,7 +871,7 @@ fn parseEpisodesResponsePage(
         const chosen: []const u8 = if (use_cn and name_cn_val != null and name_cn_val.?.len > 0) name_cn_val.? else name_val;
         const name_copy = try jsonStringDup(alloc, chosen);
         errdefer alloc.free(name_copy);
-        try episodes.append(alloc, .{ .sort = sort_f, .name = name_copy });
+        try episodes.append(alloc, .{ .sort = sort_f, .number = if (episode_type == 0) @intCast(ep_i64) else null, .name = name_copy });
     }
 
     cursor.total = total;
@@ -779,7 +934,7 @@ test "search body: escape quotes, backslashes and newlines without changing the 
     const parsed = try std.json.parseFromSlice(Search, alloc, body, .{});
     defer parsed.deinit();
     try std.testing.expectEqualStrings(keyword, parsed.value.keyword);
-    try std.testing.expectEqualStrings("rank", parsed.value.sort);
+    try std.testing.expectEqualStrings("match", parsed.value.sort);
     try std.testing.expectEqual(2, parsed.value.filter.type[0]);
 }
 
