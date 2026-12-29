@@ -119,6 +119,15 @@ fn writeJsonCache(jw: *std.json.Stringify, cache: *const CacheData) !void {
     try jw.endObject();
 }
 
+/// Reuse an edited web preview without fetching the same subjects again or writing a cache file.
+pub fn clone(alloc: std.mem.Allocator, data: *const CacheData) !CacheData {
+    var writer = std.Io.Writer.Allocating.init(alloc);
+    defer writer.deinit();
+    var jw: std.json.Stringify = .{ .writer = &writer.writer };
+    try writeJsonCache(&jw, data);
+    return parseJsonCache(alloc, writer.written());
+}
+
 /// 先写同目录临时文件，完整落盘后原子替换。失败时不删除原缓存。
 pub fn saveCache(io: std.Io, path: []const u8, cache: *CacheData) !void {
     var atomic = try std.Io.Dir.cwd().createFileAtomic(io, path, .{ .make_path = true, .replace = true });

@@ -1,0 +1,75 @@
+<!doctype html>
+<html lang="zh-CN">
+  <head>
+    <meta charset="utf-8" />
+    <meta name="viewport" content="width=device-width,initial-scale=1" />
+    <meta name="color-scheme" content="light" />
+    <title>AAA · 番剧整理控制台</title>
+    <link rel="icon" href="/icon.svg" />
+    <link rel="stylesheet" href="/style.css" />
+    <script defer src="/demo.js"></script>
+    <script defer src="/app.js"></script>
+  </head>
+  <body>
+    <header>
+      <div class="container nav">
+        <a class="brand" href="/" title="Anime Auto Arrange"><img src="/icon.svg" alt="" />AAA</a>
+        <nav>
+          <button class="navitem on" id="work"><i data-icon="layout"></i>整理工作台</button
+          ><button class="navitem" id="history"><i data-icon="history"></i>操作记录</button>
+        </nav>
+        <div class="grow"></div>
+        <span id="service"><b></b>本机服务在线</span>
+        <button class="iconbtn" id="settings" title="控制台设置" aria-label="控制台设置">
+          <i data-icon="settings"></i>
+        </button>
+      </div>
+    </header>
+    <main class="container">
+      <section id="dashboard">
+        <div class="titlebar">
+          <div class="heading">
+            <div class="line">
+              <h1>番剧整理</h1>
+              <span id="mode"></span>
+            </div>
+            <div id="paths" class="subtext">正在连接本机服务…</div>
+          </div>
+          <div class="actions">
+            <button class="btn" id="folders"><i data-icon="folder"></i>目录设置</button>
+            <div class="split">
+              <button id="scan" class="btn primary"><i data-icon="scan"></i><span>扫描媒体库</span></button
+              ><button id="options" aria-label="扫描选项" class="btn primary"><i data-icon="down"></i></button>
+              <div id="menu" hidden></div>
+            </div>
+          </div>
+        </div>
+        <div id="desk">
+          <aside class="panel">
+            <div class="aside-top">
+              <div class="line">
+                <h2>番剧列表</h2>
+                <span class="count" id="itemCount">0</span>
+                <div class="grow"></div>
+                <button class="textbtn" id="scope" title="筛选番剧">全部 <i data-icon="down"></i></button>
+              </div>
+              <label class="search"
+                ><i data-icon="search"></i
+                ><input type="search" id="query" aria-label="搜索番剧" placeholder="搜索番剧名称…"
+              /></label>
+            </div>
+            <div id="items"></div>
+          </aside>
+          <section class="panel detail" id="detail"><div class="empty">正在载入…</div></section>
+        </div>
+      </section>
+      <section id="activity" hidden></section>
+    </main>
+    <dialog id="dialog"></dialog>
+    <div id="busy" hidden>
+      <div><span class="spin"></span><strong id="busyText"></strong></div>
+    </div>
+    <div id="toast" role="status" hidden></div>
+    <input id="importFile" type="file" hidden accept="application/json,.json" />
+  </body>
+</html>

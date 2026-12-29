@@ -6,10 +6,39 @@ const scan = @import("scan.zig");
 const cache = @import("cache.zig");
 const Dir = std.Io.Dir;
 
+/// 网页只提交此数组的零基索引，不接受客户端传回的源路径或目标路径。
+pub const Entry = struct {
+    src: []const u8,
+    dest: []const u8,
+    status: enum { planned, existing, conflict },
+};
+
+const SourceIdentity = struct {
+    inode: std.Io.File.INode,
+    size: u64,
+    modified: std.Io.Timestamp,
+    changed: std.Io.Timestamp,
+
+    fn read(io: std.Io, path: []const u8) !SourceIdentity {
+        const stat = try Dir.cwd().statFile(io, path, .{ .follow_symlinks = false });
+        if (stat.kind != .file) return error.InvalidSourcePath;
+        return .{ .inode = stat.inode, .size = stat.size, .modified = stat.mtime, .changed = stat.ctime };
+    }
+
+    fn verify(self: SourceIdentity, io: std.Io, path: []const u8) !void {
+        const current = read(io, path) catch |err| switch (err) {
+            error.FileNotFound, error.NotDir, error.InvalidSourcePath => return error.SourceChanged,
+            else => return err,
+        };
+        if (!std.meta.eql(self, current)) return error.SourceChanged;
+    }
+};
+
 const PlannedFile = struct {
     src: []const u8,
     dest: []const u8,
     root_len: usize,
+    preview: ?struct { index: usize, source: SourceIdentity } = null,
     skip: bool = false,
 
     fn relativeParent(self: PlannedFile, root: []const u8) ![]const u8 {
@@ -20,6 +49,7 @@ const PlannedFile = struct {
     }
 
     fn deinit(self: PlannedFile, alloc: std.mem.Allocator) void {
+        if (self.preview != null) return; // 网页模式下由 entries 持有这两份路径。
         alloc.free(self.src);
         alloc.free(self.dest);
     }
@@ -31,6 +61,8 @@ pub const Summary = struct {
     existing: usize = 0,
     dry_run: bool = false,
     defer_writes: bool = false,
+    collect: bool = false,
+    entries: std.ArrayList(Entry) = .empty,
     planned: usize = 0,
     conflicts: usize = 0,
     destinations: std.StringHashMapUnmanaged(enum { file, directory }) = .empty,
@@ -38,8 +70,13 @@ pub const Summary = struct {
     failed: bool = false,
 
     pub fn deinit(self: *Summary, alloc: std.mem.Allocator) void {
-        var entries = self.destinations.iterator();
-        while (entries.next()) |entry| {
+        for (self.entries.items) |entry| {
+            alloc.free(entry.src);
+            alloc.free(entry.dest);
+        }
+        self.entries.deinit(alloc);
+        var destinations = self.destinations.iterator();
+        while (destinations.next()) |entry| {
             // 目录键借用首个包含它的文件键前缀。
             if (entry.value_ptr.* == .file) alloc.free(entry.key_ptr.*);
         }
@@ -81,56 +118,99 @@ pub const Summary = struct {
     }
 
     fn plan(self: *Summary, io: std.Io, alloc: std.mem.Allocator, root: []const u8, src: []const u8, dest: []const u8) !void {
-        const status: []const u8 = if (try exists(io, dest)) blk: {
+        const status: @FieldType(Entry, "status") = if (try exists(io, dest)) blk: {
             self.existing += 1;
-            break :blk "已有跳过";
+            break :blk .existing;
         } else if (!try self.reserveDestination(alloc, dest)) blk: {
             self.conflicts += 1;
-            break :blk "本轮目标重名";
+            break :blk .conflict;
         } else blk: {
             self.planned += 1;
-            if (!self.dry_run) {
-                try self.pending.ensureUnusedCapacity(alloc, 1);
-                const source = try alloc.dupe(u8, src);
-                errdefer alloc.free(source);
-                self.pending.appendAssumeCapacity(.{
-                    .src = source,
-                    .dest = try alloc.dupe(u8, dest),
-                    .root_len = root.len,
-                });
-                return;
-            }
-            break :blk "计划创建";
+            break :blk .planned;
+        };
+
+        const queue = status == .planned and !self.dry_run;
+        if (queue or self.collect) {
+            if (queue) try self.pending.ensureUnusedCapacity(alloc, 1);
+            if (self.collect) try self.entries.ensureUnusedCapacity(alloc, 1);
+            const source = try alloc.dupe(u8, src);
+            errdefer alloc.free(source);
+            const target = try alloc.dupe(u8, dest);
+            errdefer alloc.free(target);
+            if (queue) self.pending.appendAssumeCapacity(.{
+                .src = source,
+                .dest = target,
+                .root_len = root.len,
+                .preview = if (self.collect) .{ .index = self.entries.items.len, .source = try SourceIdentity.read(io, src) } else null,
+            });
+            if (self.collect) self.entries.appendAssumeCapacity(.{ .src = source, .dest = target, .status = status });
+        }
+        if (queue) return;
+        const label: []const u8 = switch (status) {
+            .planned => "计划创建",
+            .existing => "已有跳过",
+            .conflict => "本轮目标重名",
         };
         if (self.dry_run) {
-            log.print("  [DRY-RUN] {s}: {s} -> {s}\n", .{ status, src, dest });
+            log.print("  [DRY-RUN] {s}: {s} -> {s}\n", .{ label, src, dest });
         } else {
-            log.print("  [SKIP] {s}: {s} -> {s}\n", .{ status, src, dest });
+            log.print("  [SKIP] {s}: {s} -> {s}\n", .{ label, src, dest });
         }
     }
 
-    /// 批量预检通过后才允许落盘。先只读复查整批，再按创建时的实际状态执行。
     pub fn commit(self: *Summary, io: std.Io, alloc: std.mem.Allocator, root: []const u8) !void {
         if (self.dry_run or !self.defer_writes) return;
+        if (self.collect) return error.SelectionRequired;
         if (self.failed) return error.OutputPreflightFailed;
         if (self.pending.items.len == 0) return;
+        try self.commitBatch(io, alloc, root, self.pending.items);
+        for (self.pending.items) |item| item.deinit(alloc);
+        self.pending.clearRetainingCapacity();
+    }
+
+    /// 只从本地暂存的计划取路径；选择顺序不影响原计划的优先级。
+    pub fn commitSelected(self: *Summary, io: std.Io, alloc: std.mem.Allocator, root: []const u8, indices: []const usize) !void {
+        if (!self.collect or self.dry_run or !self.defer_writes) return error.SelectionRequired;
+        if (self.failed) return error.OutputPreflightFailed;
+        if (indices.len == 0 or indices.len > self.pending.items.len) return error.InvalidSelection;
+        var selected = try std.DynamicBitSetUnmanaged.initEmpty(alloc, self.entries.items.len);
+        defer selected.deinit(alloc);
+        for (indices) |index| {
+            if (index >= self.entries.items.len or self.entries.items[index].status != .planned or selected.isSet(index))
+                return error.InvalidSelection;
+            selected.set(index);
+        }
+        var batch = try std.ArrayList(PlannedFile).initCapacity(alloc, indices.len);
+        defer batch.deinit(alloc);
+        for (self.pending.items) |item| {
+            const preview = item.preview orelse return error.InvalidSelection;
+            if (selected.isSet(preview.index)) batch.appendAssumeCapacity(item);
+        }
+        if (batch.items.len != indices.len) return error.InvalidSelection;
+        try self.commitBatch(io, alloc, root, batch.items);
+    }
+
+    /// 批量预检通过后才允许落盘。先只读复查整批，再按创建时的实际状态执行。
+    fn commitBatch(self: *Summary, io: std.Io, alloc: std.mem.Allocator, root: []const u8, batch: []PlannedFile) !void {
         try checkRoot(io, root);
         var last: []const u8 = "";
-        for (self.pending.items) |*item| {
+        for (batch) |*item| {
             const rel = try item.relativeParent(root);
             if (!std.mem.eql(u8, last, rel)) {
                 alloc.free(try ensureDirectory(io, alloc, root, rel, true));
                 last = rel;
             }
             item.skip = try exists(io, item.dest);
-            if (item.skip) continue;
-            const source = try Dir.cwd().statFile(io, item.src, .{ .follow_symlinks = false });
-            if (source.kind != .file) return error.InvalidSourcePath;
+            if (item.preview) |preview| {
+                try preview.source.verify(io, item.src);
+            } else if (!item.skip) {
+                _ = try SourceIdentity.read(io, item.src);
+            }
         }
         try Dir.cwd().createDirPath(io, root);
         try checkRoot(io, root);
         last = "";
-        for (self.pending.items) |item| {
+        for (batch) |item| {
             if (item.skip) {
                 self.existing += 1;
                 log.print("  [SKIP] 已存在，保留原文件: {s}\n", .{item.dest});
@@ -143,8 +223,6 @@ pub const Summary = struct {
             }
             try self.writeOne(io, alloc, item.src, item.dest);
         }
-        for (self.pending.items) |item| item.deinit(alloc);
-        self.pending.clearRetainingCapacity();
     }
 
     fn writeOne(self: *Summary, io: std.Io, alloc: std.mem.Allocator, src: []const u8, dest: []const u8) !void {
@@ -175,6 +253,7 @@ pub fn writeFiles(
 ) !void {
     if (files.len == 0) return;
     const planning = summary.dry_run or summary.defer_writes;
+    if (summary.collect and !planning) return error.SelectionRequired;
     errdefer if (summary.defer_writes) {
         summary.failed = true;
     };
@@ -442,4 +521,113 @@ test "deferred output never starts a batch after a failed preflight or lost sour
     try tmp.dir.deleteFile(t.io, "input.mkv");
     try t.expectError(error.FileNotFound, pending.commit(t.io, alloc, root));
     try t.expectError(error.FileNotFound, tmp.dir.access(t.io, "missing", .{}));
+}
+
+fn previewInput(src: []const u8, rel: []const u8) scan.LocalFileInfo {
+    return .{ .rel_path = rel, .full_path = src, .name_only = Dir.path.stem(rel), .ext = Dir.path.extension(rel) };
+}
+
+test "web preview collects every result and only commits selected planned indices" {
+    const t = std.testing;
+    const alloc = t.allocator;
+    var tmp = t.tmpDir(.{});
+    defer tmp.cleanup();
+    const base = try tmp.dir.realPathFileAlloc(t.io, ".", alloc);
+    defer alloc.free(base);
+    const root = try Dir.path.join(alloc, &.{ base, "out" });
+    defer alloc.free(root);
+    try tmp.dir.createDirPath(t.io, "out/Show");
+    try tmp.dir.writeFile(t.io, .{ .sub_path = "out/Show/old.mkv", .data = "keep" });
+    try tmp.dir.writeFile(t.io, .{ .sub_path = "a.mkv", .data = "source-a" });
+    try tmp.dir.writeFile(t.io, .{ .sub_path = "b.mkv", .data = "source-b" });
+    var summary: Summary = .{ .collect = true, .defer_writes = true };
+    defer summary.deinit(alloc);
+    {
+        const a = try Dir.path.join(alloc, &.{ base, "a.mkv" });
+        defer alloc.free(a);
+        const b = try Dir.path.join(alloc, &.{ base, "b.mkv" });
+        defer alloc.free(b);
+        try writeFiles(t.io, alloc, root, "Show", &.{
+            previewInput(a, "old.mkv"),
+            previewInput(a, "unselected/a.mkv"),
+            previewInput(b, "unselected/a.mkv"),
+        }, null, &summary);
+        try writeFiles(t.io, alloc, root, "Show", &.{
+            previewInput(b, "selected/b.mkv"),
+            previewInput(b, "race.mkv"),
+        }, null, &summary);
+    }
+    const entries = summary.entries.items;
+    try t.expectEqual(5, entries.len);
+    try t.expectEqual(.existing, entries[0].status);
+    try t.expectEqual(.planned, entries[1].status);
+    try t.expectEqual(.conflict, entries[2].status);
+    try t.expectEqual(.planned, entries[3].status);
+    try t.expectEqual(.planned, entries[4].status);
+    try t.expectEqualStrings("a.mkv", Dir.path.basename(entries[0].src));
+    try t.expectEqualStrings("b.mkv", Dir.path.basename(entries[2].src));
+    try t.expectEqualStrings(entries[1].dest, entries[2].dest);
+    try t.expectEqualStrings("b.mkv", Dir.path.basename(entries[3].dest));
+
+    try t.expectError(error.SelectionRequired, summary.commit(t.io, alloc, root));
+    for ([_][]const usize{ &.{}, &.{0}, &.{ 3, 2 }, &.{ 3, 3 }, &.{ 3, 5 }, &.{std.math.maxInt(usize)} }) |indices| {
+        try t.expectError(error.InvalidSelection, summary.commitSelected(t.io, alloc, root, indices));
+    }
+    try t.expectError(error.InvalidOutputPath, summary.commitSelected(t.io, alloc, base, &.{3}));
+    try t.expectError(error.FileNotFound, tmp.dir.access(t.io, "out/Show/selected", .{}));
+
+    // 未勾选的源文件已被移走，不能妨碍勾选项；刚刚出现的目标文件也不能覆盖。
+    try tmp.dir.deleteFile(t.io, "a.mkv");
+    try tmp.dir.writeFile(t.io, .{ .sub_path = "out/Show/race.mkv", .data = "other" });
+    try summary.commitSelected(t.io, alloc, root, &.{ 4, 3 });
+    try t.expectEqual(1, summary.linked + summary.copied);
+    try t.expectEqual(2, summary.existing);
+    try t.expectEqual(1, summary.conflicts);
+    try t.expectError(error.FileNotFound, tmp.dir.access(t.io, "out/Show/unselected", .{}));
+    const contents = try tmp.dir.readFileAlloc(t.io, "out/Show/selected/b.mkv", alloc, .limited(64));
+    defer alloc.free(contents);
+    try t.expectEqualStrings("source-b", contents);
+    const kept = try tmp.dir.readFileAlloc(t.io, "out/Show/race.mkv", alloc, .limited(64));
+    defer alloc.free(kept);
+    try t.expectEqualStrings("other", kept);
+}
+
+test "web selection revalidates all chosen source identities before creating any output" {
+    const t = std.testing;
+    const alloc = t.allocator;
+    var tmp = t.tmpDir(.{});
+    defer tmp.cleanup();
+    const base = try tmp.dir.realPathFileAlloc(t.io, ".", alloc);
+    defer alloc.free(base);
+    const root = try Dir.path.join(alloc, &.{ base, "out" });
+    defer alloc.free(root);
+    const a = try Dir.path.join(alloc, &.{ base, "a.mkv" });
+    defer alloc.free(a);
+    const b = try Dir.path.join(alloc, &.{ base, "b.mkv" });
+    defer alloc.free(b);
+    try tmp.dir.writeFile(t.io, .{ .sub_path = "a.mkv", .data = "first" });
+    const files = [_]scan.LocalFileInfo{ previewInput(a, "first.mkv"), previewInput(b, "last.mkv") };
+    for ([_]enum { replace, resize, remove }{ .replace, .resize, .remove }) |change| {
+        try tmp.dir.writeFile(t.io, .{ .sub_path = "b.mkv", .data = "before" });
+        var summary: Summary = .{ .collect = true, .defer_writes = true };
+        defer summary.deinit(alloc);
+        try writeFiles(t.io, alloc, root, "Show", &files, null, &summary);
+        switch (change) {
+            .replace => {
+                try tmp.dir.rename("b.mkv", tmp.dir, "backup.mkv", t.io);
+                try tmp.dir.writeFile(t.io, .{ .sub_path = "b.mkv", .data = "change" });
+            },
+            .resize => try tmp.dir.writeFile(t.io, .{ .sub_path = "b.mkv", .data = "resized" }),
+            .remove => try tmp.dir.deleteFile(t.io, "b.mkv"),
+        }
+        try t.expectError(error.SourceChanged, summary.commitSelected(t.io, alloc, root, &.{ 0, 1 }));
+        try t.expectError(error.FileNotFound, tmp.dir.access(t.io, "out", .{}));
+        try t.expectEqual(1, (try tmp.dir.statFile(t.io, "a.mkv", .{})).nlink);
+    }
+
+    var failed: Summary = .{ .collect = true, .defer_writes = true };
+    defer failed.deinit(alloc);
+    try t.expectError(error.FileNotFound, writeFiles(t.io, alloc, root, "Show", &files, null, &failed));
+    try t.expectError(error.OutputPreflightFailed, failed.commitSelected(t.io, alloc, root, &.{0}));
+    try t.expectError(error.FileNotFound, tmp.dir.access(t.io, "out", .{}));
 }

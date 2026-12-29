@@ -315,6 +315,24 @@ pub const Season = struct {
     score: f64, // 评分
 };
 
+/// 控制台候选卡片。各字段归调用方所有，不借用 HTTP 响应或 JSON 解析器的内存。
+pub const SubjectCard = struct {
+    id: i32,
+    title: []const u8,
+    original: []const u8,
+    platform: []const u8,
+    date: []const u8,
+    cover: []const u8,
+
+    pub fn deinit(self: SubjectCard, alloc: std.mem.Allocator) void {
+        alloc.free(self.title);
+        alloc.free(self.original);
+        alloc.free(self.platform);
+        alloc.free(self.date);
+        alloc.free(self.cover);
+    }
+};
+
 /// 单集信息（sort 为集号/排序，可能是小数）。
 pub const Episode = struct {
     sort: f64,
@@ -400,14 +418,28 @@ fn valueAsF64(v: std.json.Value) ?f64 {
     };
 }
 
-/// 手动指定条目只查询详情，不再用名称搜索或让 LLM 重新选择。
-pub fn getSeasonById(io: std.Io, alloc: std.mem.Allocator, id: i32, use_cn: bool) !Season {
+fn fetchSubject(io: std.Io, alloc: std.mem.Allocator, id: i32) ![]u8 {
     if (id <= 0) return error.InvalidSubjectId;
     var url_buf: [64]u8 = undefined;
     const url = try std.fmt.bufPrint(&url_buf, "https://api.bgm.tv/v0/subjects/{d}", .{id});
     var client = std.http.Client{ .io = io, .allocator = alloc };
     defer client.deinit();
-    const body = try fetchBangumi(&client, url, null);
+    return fetchBangumi(&client, url, null);
+}
+
+fn checkedSubject(value: std.json.Value, id: i32) !std.json.ObjectMap {
+    if (value != .object) return error.InvalidBangumiSubject;
+    const subject = value.object;
+    const actual = subject.get("id") orelse return error.InvalidBangumiSubject;
+    if (actual != .integer or actual.integer != id) return error.SubjectIdMismatch;
+    const kind = subject.get("type") orelse return error.InvalidBangumiSubject;
+    if (kind != .integer or kind.integer != 2) return error.SubjectNotAnime;
+    return subject;
+}
+
+/// 手动指定条目只查询详情，不再用名称搜索或让 LLM 重新选择。
+pub fn getSeasonById(io: std.Io, alloc: std.mem.Allocator, id: i32, use_cn: bool) !Season {
+    const body = try fetchSubject(io, alloc, id);
     defer alloc.free(body);
     return parseSubjectById(alloc, body, id, use_cn);
 }
@@ -415,13 +447,96 @@ pub fn getSeasonById(io: std.Io, alloc: std.mem.Allocator, id: i32, use_cn: bool
 fn parseSubjectById(alloc: std.mem.Allocator, body: []const u8, id: i32, use_cn: bool) !Season {
     var parsed = try std.json.parseFromSlice(std.json.Value, alloc, body, .{});
     defer parsed.deinit();
-    if (parsed.value != .object) return error.InvalidBangumiSubject;
-    const subject = parsed.value.object;
-    const actual = subject.get("id") orelse return error.InvalidBangumiSubject;
-    if (actual != .integer or actual.integer != id) return error.SubjectIdMismatch;
-    const kind = subject.get("type") orelse return error.InvalidBangumiSubject;
-    if (kind != .integer or kind.integer != 2) return error.SubjectNotAnime;
+    const subject = try checkedSubject(parsed.value, id);
     return try seasonFromSubject(alloc, subject, use_cn) orelse error.InvalidBangumiSubject;
+}
+
+const search_url = "https://api.bgm.tv/v0/search/subjects";
+
+pub fn subjectCard(io: std.Io, alloc: std.mem.Allocator, id: i32, use_cn: bool) !SubjectCard {
+    const body = try fetchSubject(io, alloc, id);
+    defer alloc.free(body);
+    return parseSubjectCard(alloc, body, id, use_cn);
+}
+
+fn parseSubjectCard(alloc: std.mem.Allocator, body: []const u8, id: i32, use_cn: bool) !SubjectCard {
+    var parsed = try std.json.parseFromSlice(std.json.Value, alloc, body, .{});
+    defer parsed.deinit();
+    return makeCard(alloc, try checkedSubject(parsed.value, id), id, use_cn);
+}
+
+/// 手动选择保留 Bangumi 的相关性排序，不套用自动识别的季号和片种排除规则。
+pub fn searchCards(io: std.Io, alloc: std.mem.Allocator, term: []const u8, use_cn: bool) ![]SubjectCard {
+    const keyword = std.mem.trim(u8, term, &std.ascii.whitespace);
+    if (keyword.len == 0) return &.{};
+    var client = std.http.Client{ .io = io, .allocator = alloc };
+    defer client.deinit();
+    const payload = try buildSearchRequestBody(alloc, keyword);
+    defer alloc.free(payload);
+    const body = try fetchBangumi(&client, search_url, payload);
+    defer alloc.free(body);
+    return parseSearchCards(alloc, body, use_cn);
+}
+
+fn searchRows(value: std.json.Value) ![]const std.json.Value {
+    if (value != .object) return error.InvalidBangumiSearch;
+    const data = value.object.get("data") orelse return error.InvalidBangumiSearch;
+    if (data != .array) return error.InvalidBangumiSearch;
+    return data.array.items;
+}
+
+fn parseSearchCards(alloc: std.mem.Allocator, body: []const u8, use_cn: bool) ![]SubjectCard {
+    var parsed = try std.json.parseFromSlice(std.json.Value, alloc, body, .{});
+    defer parsed.deinit();
+    const rows = try searchRows(parsed.value);
+    var cards = try std.ArrayList(SubjectCard).initCapacity(alloc, @min(12, rows.len));
+    errdefer {
+        for (cards.items) |card| card.deinit(alloc);
+        cards.deinit(alloc);
+    }
+    next: for (rows) |row| {
+        if (row != .object) continue;
+        const id_value = row.object.get("id") orelse continue;
+        if (id_value != .integer) continue;
+        const id = std.math.cast(i32, id_value.integer) orelse continue;
+        if (id <= 0) continue;
+        const subject = checkedSubject(row, id) catch continue;
+        for (cards.items) |card| if (card.id == id) continue :next;
+        const card = makeCard(alloc, subject, id, use_cn) catch |err| switch (err) {
+            error.InvalidBangumiSubject => continue,
+            else => return err,
+        };
+        cards.appendAssumeCapacity(card);
+        if (cards.items.len == 12) break;
+    }
+    return cards.toOwnedSlice(alloc);
+}
+
+fn coverUrl(obj: std.json.ObjectMap) []const u8 {
+    const images = obj.get("images") orelse return "";
+    if (images != .object) return "";
+    // 主机后必须紧跟 /，不能把用户信息、伪造域名后缀或其它端口交给浏览器。
+    const origin = "https://lain.bgm.tv/";
+    for ([_][]const u8{ "common", "medium", "large", "small", "grid" }) |size| {
+        const url = stringField(images.object, size);
+        if (url.len <= origin.len or !std.ascii.startsWithIgnoreCase(url, origin)) continue;
+        for (url[origin.len..]) |c| {
+            if (std.ascii.isControl(c) or c == ' ' or c == '\\') break;
+        } else return url;
+    }
+    return "";
+}
+
+fn makeCard(alloc: std.mem.Allocator, obj: std.json.ObjectMap, id: i32, use_cn: bool) !SubjectCard {
+    const names = subjectNames(obj, use_cn) orelse return error.InvalidBangumiSubject;
+    var card: SubjectCard = .{ .id = id, .title = "", .original = "", .platform = "", .date = "", .cover = "" };
+    errdefer card.deinit(alloc);
+    card.title = try alloc.dupe(u8, names.title);
+    card.original = try alloc.dupe(u8, names.original);
+    card.platform = try alloc.dupe(u8, stringField(obj, "platform"));
+    card.date = try alloc.dupe(u8, stringField(obj, "date"));
+    card.cover = try alloc.dupe(u8, coverUrl(obj));
+    return card;
 }
 
 /// 返回的 Season 由调用方释放。没有相关候选时返回 null，不用排行榜首项兜底。
@@ -444,7 +559,7 @@ fn searchSeason(alloc: std.mem.Allocator, term: []const u8, use_cn: bool, client
         }
         const payload = try buildSearchRequestBody(alloc, keyword);
         defer alloc.free(payload);
-        const body = try fetch(client, "https://api.bgm.tv/v0/search/subjects", payload);
+        const body = try fetch(client, search_url, payload);
         defer alloc.free(body);
         if (try selectSeason(alloc, query, body, use_cn)) |season| return season;
     }
@@ -589,13 +704,9 @@ fn candidateScore(alloc: std.mem.Allocator, query: Title, obj: std.json.ObjectMa
 fn selectSeason(alloc: std.mem.Allocator, query: Title, body: []const u8, use_cn: bool) !?Season {
     var parsed = try std.json.parseFromSlice(std.json.Value, alloc, body, .{});
     defer parsed.deinit();
-    if (parsed.value != .object) return error.InvalidBangumiSearch;
-    const data = parsed.value.object.get("data") orelse return error.InvalidBangumiSearch;
-    if (data != .array) return error.InvalidBangumiSearch;
-
     var best: ?std.json.ObjectMap = null;
     var highest: i32 = 0;
-    for (data.array.items) |item| {
+    for (try searchRows(parsed.value)) |item| {
         if (item != .object) continue;
         const score = try candidateScore(alloc, query, item.object) orelse continue;
         if (score > highest) {
@@ -606,6 +717,14 @@ fn selectSeason(alloc: std.mem.Allocator, query: Title, body: []const u8, use_cn
     return seasonFromSubject(alloc, best orelse return null, use_cn);
 }
 
+fn subjectNames(obj: std.json.ObjectMap, use_cn: bool) ?struct { title: []const u8, original: []const u8 } {
+    const original = std.mem.trim(u8, stringField(obj, "name"), &std.ascii.whitespace);
+    const chinese = std.mem.trim(u8, stringField(obj, "name_cn"), &std.ascii.whitespace);
+    const chosen = if (use_cn and chinese.len > 0) chinese else original;
+    if (chosen.len == 0) return null;
+    return .{ .title = chosen, .original = original };
+}
+
 /// 搜索和条目详情共用语言选择与字段解析，返回值不借用 JSON 内存。
 fn seasonFromSubject(alloc: std.mem.Allocator, selected: std.json.ObjectMap, use_cn: bool) !?Season {
     const id_val = selected.get("id") orelse return null;
@@ -613,12 +732,8 @@ fn seasonFromSubject(alloc: std.mem.Allocator, selected: std.json.ObjectMap, use
     const id_int = std.math.cast(i32, id_i64) orelse return null;
     if (id_int <= 0) return null;
 
-    const name_val_v = selected.get("name") orelse return null;
-    const original = std.mem.trim(u8, valueAsString(name_val_v) orelse return null, &std.ascii.whitespace);
-    const chinese = if (selected.get("name_cn")) |cn| std.mem.trim(u8, valueAsString(cn) orelse "", &std.ascii.whitespace) else "";
-    const chosen = if (use_cn and chinese.len > 0) chinese else original;
-    if (chosen.len == 0) return null;
-    const name_copy = try jsonStringDup(alloc, chosen);
+    const names = subjectNames(selected, use_cn) orelse return null;
+    const name_copy = try jsonStringDup(alloc, names.title);
     errdefer alloc.free(name_copy);
 
     // 提取平台信息
@@ -649,6 +764,64 @@ fn seasonFromSubject(alloc: std.mem.Allocator, selected: std.json.ObjectMap, use
         .eps = eps_count,
         .score = rating_score,
     };
+}
+
+test "subject cards preserve API order, filter invalid or duplicate rows and stop at twelve" {
+    const t = std.testing;
+    const alloc = t.allocator;
+    var json: std.ArrayList(u8) = .empty;
+    defer json.deinit(alloc);
+    try json.appendSlice(alloc,
+        \\{"data":[null,{"type":1,"id":1,"name":"book"},{"type":2,"id":0,"name":"invalid"},
+        \\{"type":2,"id":3,"name":" "},{"type":2,"id":42,"name":"Original","name_cn":"中文名","platform":"TV","date":"2026-04-01",
+        \\"images":{"common":"https://lain.bgm.tv/r/400/pic/cover/l/42.jpg"}},{"id":42,"type":2,"name":"duplicate"}
+    );
+    for (1..15) |n| try json.print(alloc, ",{{\"type\":2,\"id\":{d},\"name\":\"Title {d}\"}}", .{ n, n });
+    try json.appendSlice(alloc, "]}");
+    const cards = try parseSearchCards(alloc, json.items, true);
+    defer {
+        for (cards) |card| card.deinit(alloc);
+        alloc.free(cards);
+    }
+    @memset(json.items, 0); // 返回的字段不能指向响应或解析临时内存。
+    try t.expectEqual(12, cards.len);
+    try t.expectEqual(42, cards[0].id);
+    try t.expectEqualStrings("中文名", cards[0].title);
+    try t.expectEqualStrings("Original", cards[0].original);
+    try t.expectEqualStrings("TV", cards[0].platform);
+    try t.expectEqualStrings("2026-04-01", cards[0].date);
+    try t.expectEqualStrings("https://lain.bgm.tv/r/400/pic/cover/l/42.jpg", cards[0].cover);
+    try t.expectEqualStrings("Title 1", cards[1].title);
+    try t.expectEqualStrings("", cards[1].date);
+    try t.expectEqual(11, cards[11].id);
+    try t.expectError(error.InvalidBangumiSearch, parseSearchCards(alloc, "{}", true));
+    const empty = try searchCards(t.io, alloc, " \t", true);
+    defer alloc.free(empty);
+    try t.expectEqual(0, empty.len);
+}
+
+test "subject card validates ID, anime type and exact HTTPS cover origin" {
+    const t = std.testing;
+    const body =
+        \\{"id":42,"type":2,"name":"Original","name_cn":"中文名","date":null,"images":{
+        \\"common":"https://lain.bgm.tv.evil.invalid/fake","medium":"https://lain.bgm.tv/image.jpg"}}
+    ;
+    const card = try parseSubjectCard(t.allocator, body, 42, false);
+    defer card.deinit(t.allocator);
+    try t.expectEqualStrings("Original", card.title);
+    try t.expectEqualStrings("https://lain.bgm.tv/image.jpg", card.cover);
+    try t.expectEqualStrings("", card.date);
+    try t.expectError(error.SubjectIdMismatch, parseSubjectCard(t.allocator, body, 43, true));
+    try t.expectError(error.SubjectNotAnime, parseSubjectCard(t.allocator,
+        \\{"id":42,"type":4,"name":"game"}
+    , 42, true));
+    try t.expectError(error.InvalidSubjectId, subjectCard(t.io, t.allocator, -1, true));
+    const untrusted = try parseSubjectCard(t.allocator,
+        \\{"type":2,"id":42,"name":"A","images":{"common":"http://lain.bgm.tv/a","medium":"https://lain.bgm.tv@evil.invalid/b",
+        \\"large":"https://lain.bgm.tv:8443/c","small":"//lain.bgm.tv/d","grid":"data:image/png;base64,AA"}}
+    , 42, true);
+    defer untrusted.deinit(t.allocator);
+    try t.expectEqualStrings("", untrusted.cover);
 }
 
 fn expectSelection(term: []const u8, body: []const u8, expected: ?i32) !void {

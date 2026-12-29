@@ -35,6 +35,14 @@ Build output (Windows example): `zig-out/bin/aaa.exe`
 
 ---
 
+## Local web console
+
+Run `zig build run -- --web`, or launch the compiled binary with `--web`. On Windows you can also double-click [启动控制台.cmd](启动控制台.cmd). Open [http://127.0.0.1:8788/](http://127.0.0.1:8788/) on this computer. Change the port with `--port 9090`, pass a configuration with `-c`, or enforce offline mode with `--offline`. Stop with Ctrl+C. The server and UI are embedded in the executable.
+
+The console shows a labeled sample library if no valid directories are configured. Choose real folders in settings, scan, review the file mappings, select a Bangumi subject or correct episode numbers, then confirm selected files for the current title or across titles. The latter includes checked files hidden by filters. Only the latest preview is accepted and selected sources are checked again before writing. You can export and import overrides as JSON.
+
+Folder preferences and operation history are local to the browser; your TOML is unchanged. Online previews, search and artwork use Bangumi. Web-based LLM assistance is opt-in. Offline mode does not load remote artwork.
+
 ## Usage
 
 Copy [config.example.toml](config.example.toml) to `config.toml` if you don't already have a configuration. Set `[paths].base` to the input directory and `[paths].anime` to the output directory. Paths in the configuration are relative to its own directory. On Windows use forward slashes or double backslashes.

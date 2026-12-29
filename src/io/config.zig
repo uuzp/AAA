@@ -38,6 +38,8 @@ const DEFAULT_PROMPT_TEMPLATE =
 ;
 
 pub const CliOptions = struct {
+    web: bool = false,
+    port: ?u16 = null,
     config_path: []const u8 = default_config_path,
     dry_run: bool = false,
     offline: bool = false,
@@ -222,6 +224,18 @@ pub fn parseCliOptions(args: []const [:0]const u8) !CliOptions {
     while (i < args.len) : (i += 1) {
         const arg = args[i];
         if (std.mem.eql(u8, arg, "--help") or std.mem.eql(u8, arg, "-h")) return error.ShowUsage;
+        if (std.mem.eql(u8, arg, "--web")) {
+            options.web = true;
+            continue;
+        }
+        if (std.mem.eql(u8, arg, "--port")) {
+            if (options.port != null) return error.InvalidPort;
+            i += 1;
+            if (i >= args.len) return error.InvalidPort;
+            options.port = std.fmt.parseInt(u16, args[i], 10) catch return error.InvalidPort;
+            if (options.port == 0) return error.InvalidPort;
+            continue;
+        }
         if (std.mem.eql(u8, arg, "--dry-run") or std.mem.eql(u8, arg, "--preview") or std.mem.eql(u8, arg, "-n")) {
             options.dry_run = true;
             continue;
@@ -261,6 +275,8 @@ pub fn parseCliOptions(args: []const [:0]const u8) !CliOptions {
         has_config = true;
         options.config_path = args[i];
     }
+    if (options.port != null and !options.web) return error.InvalidPort;
+    if (options.web and (options.overrides_path != null or options.export_path != null or options.dry_run or options.rematch)) return error.WebOptions;
     return options;
 }
 
@@ -598,4 +614,15 @@ test "rematch combines with preview but never with offline mode" {
     try t.expect(cfg.rematch and cfg.dry_run and !cfg.offline);
     try t.expectError(error.IncompatibleOptions, parseCliOptions(&.{ "aaa", "--offline", "--rematch" }));
     try t.expectError(error.IncompatibleOptions, parseCliOptions(&.{ "aaa", "--rematch", "--offline" }));
+}
+
+test "web starts on loopback with optional port and config; CLI write options cannot leak into server mode" {
+    const t = std.testing;
+    const cli = try parseCliOptions(&.{ "aaa", "--web", "--port", "9090", "-c", "other.toml", "--offline" });
+    try t.expect(cli.web and cli.offline);
+    try t.expectEqual(9090, cli.port);
+    try t.expectEqualStrings("other.toml", cli.config_path);
+    try t.expectError(error.InvalidPort, parseCliOptions(&.{ "aaa", "--web", "--port", "65536" }));
+    try t.expectError(error.InvalidPort, parseCliOptions(&.{ "aaa", "--port", "8000" }));
+    try t.expectError(error.WebOptions, parseCliOptions(&.{ "aaa", "--web", "--export-overrides", "x.json" }));
 }

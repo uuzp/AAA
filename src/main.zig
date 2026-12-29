@@ -8,6 +8,8 @@ const log = @import("io/log.zig");
 comptime {
     if (builtin.is_test) {
         _ = app;
+        _ = @import("web/server.zig");
+        _ = @import("web/http.zig");
         _ = @import("io/link.zig");
         _ = @import("io/scan.zig");
         _ = @import("io/overrides.zig");
@@ -47,6 +49,14 @@ pub fn main(init: std.process.Init) !void {
             printUsage();
             return err;
         },
+        error.InvalidPort => {
+            std.debug.print("[ERROR] --port 仅用于 --web，请提供 1 至 65535 的端口。\n", .{});
+            return err;
+        },
+        error.WebOptions => {
+            std.debug.print("[ERROR] 网页模式请在控制台中预览、重新匹配和导入导出规则。\n", .{});
+            return err;
+        },
         error.IncompatibleOptions => {
             std.debug.print("[ERROR] --rematch 需要联网，不能和 --offline 同时使用\n", .{});
             return err;
@@ -58,7 +68,8 @@ pub fn main(init: std.process.Init) !void {
         },
     };
 
-    var cfg = config.loadFromFile(init.io, alloc, cli.config_path, init.environ_map.get("OPENROUTER_API_KEY") orelse "") catch |err| {
+    var cfg = config.loadFromFile(init.io, alloc, cli.config_path, init.environ_map.get("OPENROUTER_API_KEY") orelse "") catch |err| blk: {
+        if (cli.web and err == error.FileNotFound and std.mem.eql(u8, cli.config_path, config.default_config_path)) break :blk try config.defaultConfig(alloc);
         if (err == error.FileNotFound) {
             std.debug.print("[ERROR] 配置文件不存在: {s}\n", .{cli.config_path});
             printUsage();
@@ -68,6 +79,7 @@ pub fn main(init: std.process.Init) !void {
     defer config.deinit(&cfg, alloc);
 
     cli.applyRuntime(&cfg);
+    if (cli.web) return @import("web/server.zig").serve(init.io, alloc, &cfg, cli.port orelse 8788);
     if (cli.overrides_path) |path| {
         cfg.overrides = @import("io/overrides.zig").load(init.io, alloc, path) catch |err| {
             std.debug.print("[ERROR] 无法加载纠错文件: {s} ({s})\n", .{ path, @errorName(err) });
@@ -83,6 +95,7 @@ pub fn main(init: std.process.Init) !void {
 fn printUsage() void {
     std.debug.print(
         "用法: aaa [--dry-run] [--offline | --rematch] [--overrides 纠错.json] [--export-overrides 新模板.json] [--config 配置.toml | 配置.toml]\n" ++
+            "  aaa --web [--port 8788] [--offline] [-c 配置.toml]  启动本机管理控制台\n" ++
             "  -c, --config            指定配置文件，默认 config.toml\n" ++
             "  -n, --dry-run, --preview 预览匹配、缺集和同名冲突，不写输出、缓存或日志\n" ++
             "      --overrides         按条目键指定 Bangumi ID 或文件集号\n" ++

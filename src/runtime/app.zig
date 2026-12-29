@@ -13,11 +13,17 @@ const filter = @import("../io/filter.zig");
 const link = @import("../io/link.zig");
 const Template = @import("../io/template.zig").Template;
 const rename = @import("../io/rename.zig");
+const Review = @import("review.zig");
 const resolver = @import("resolver.zig");
 const util = @import("../io/util.zig");
 
 pub fn run(io: std.Io, alloc: Allocator, cfg: config.AppConfig) !void {
-    const preview = cfg.dry_run or cfg.export_path != null;
+    return prepare(io, alloc, cfg, null, null);
+}
+
+/// The browser runs the same resolver and preflight, retaining a plan instead of writing it.
+pub fn prepare(io: std.Io, alloc: Allocator, cfg: config.AppConfig, review: ?*Review, previous: ?*const cache.CacheData) !void {
+    const preview = review != null or cfg.dry_run or cfg.export_path != null;
     api.llm.configure(.{
         .url = cfg.llm_url,
         .api_key = if (cfg.offline) "" else cfg.llm_api_key,
@@ -34,11 +40,12 @@ pub fn run(io: std.Io, alloc: Allocator, cfg: config.AppConfig) !void {
     const cache_file = try Dir.path.join(alloc, &.{ cfg.cache_dir, "cache.json" });
     defer alloc.free(cache_file);
     if (cfg.export_path) |path| try validateTemplatePath(io, alloc, path, cache_file);
-    var data = cache.loadCache(io, alloc, cache_file) catch |err| {
+    var data = if (previous) |old| try cache.store.clone(alloc, old) else cache.loadCache(io, alloc, cache_file) catch |err| {
         log.err("缓存读取失败，已保留原文件: {s} ({s})\n", .{ cache_file, @errorName(err) });
         return err;
     };
-    defer data.deinit(alloc);
+    var retained = false;
+    defer if (!retained) data.deinit(alloc);
     try syncCacheRoots(alloc, cfg, &data);
     log.info("缓存加载完成 (WorkItems: {} 条, Seasons: {} 条)\n", .{ data.work_items.count(), data.seasons.count() });
 
@@ -65,8 +72,9 @@ pub fn run(io: std.Io, alloc: Allocator, cfg: config.AppConfig) !void {
     var llm_names = resolver.LlmNameMap.init(alloc);
     defer resolver.deinitLlmNameMap(alloc, &llm_names);
     var resolved: resolver.RunSummary = .{};
-    var output: link.Summary = .{ .dry_run = preview, .defer_writes = !preview };
-    defer output.deinit(alloc);
+    var local_output: link.Summary = .{ .dry_run = preview, .defer_writes = !preview };
+    defer local_output.deinit(alloc);
+    const output = if (review) |view| &view.output else &local_output;
     var missing: MissingSummary = .{};
     defer missing.deinit(alloc);
     for (items, 0..) |wi, idx| {
@@ -74,10 +82,22 @@ pub fn run(io: std.Io, alloc: Allocator, cfg: config.AppConfig) !void {
         var result = try resolver.resolveSeasonForWorkItem(io, alloc, cfg, wi, &data, &llm_names);
         defer result.deinit(alloc);
         resolved.record(result);
-        try processOneWorkItem(io, alloc, cfg, wi, result.season, &data, &output, &missing, if (cfg.export_path != null) &tpl else null);
+        try processOneWorkItem(io, alloc, cfg, wi, result, &data, output, &missing, if (cfg.export_path != null) &tpl else null, review);
     }
 
     try missing.report(alloc, &data);
+    if (review) |view| {
+        const a = view.arena.allocator();
+        for (view.items.items) |*item| {
+            if (item.subject_id) |id| {
+                if (missing.groups.get(id)) |numbers| item.missing = try a.dupe(f64, numbers.items);
+            }
+        }
+        view.cache_path = try a.dupe(u8, cache_file);
+        view.data = data;
+        retained = true;
+        return;
+    }
     // 整批规则、目标路径均已检查；不重复联网或重新匹配。
     if (cfg.export_path) |path| {
         tpl.save(io, alloc, path) catch |err| {
@@ -182,12 +202,14 @@ fn processOneWorkItem(
     alloc: Allocator,
     cfg: config.AppConfig,
     wi: scan.WorkItem,
-    resolved: ?api.Season,
+    result: resolver.ResolveResult,
     data: *cache.CacheData,
     summary: *link.Summary,
     missing: *MissingSummary,
     tpl: ?*Template,
+    review: ?*Review,
 ) !void {
+    const first = summary.entries.items.len;
     var files = try scan.scanWorkItem(io, alloc, cfg.base, wi, cfg.special_folders);
     defer {
         for (files.items) |f| f.deinit(alloc);
@@ -200,10 +222,11 @@ fn processOneWorkItem(
             return std.mem.lessThan(u8, a.rel_path, b.rel_path);
         }
     }.less);
-    const season = resolved orelse {
+    const season = result.season orelse {
         try requireNoManualEpisodes(files.items);
-        if (cfg.offline or cfg.rematch) return;
-        return link.writeFiles(io, alloc, cfg.anime, wi.output_rel, files.items, null, summary);
+        if (!cfg.offline and !cfg.rematch) try link.writeFiles(io, alloc, cfg.anime, wi.output_rel, files.items, null, summary);
+        if (review) |view| try view.capture(wi, result, first, null, null);
+        return;
     };
     const folder = try util.sanitizeFilename(alloc, season.name);
     defer alloc.free(folder);
@@ -265,6 +288,7 @@ fn processOneWorkItem(
         log.info("保留 {d} 个附加文件或季号不明文件的原名，不参与正片匹配。\n", .{unchanged.items.len});
         try link.writeFiles(io, alloc, cfg.anime, folder, unchanged.items, null, summary);
     }
+    if (review) |view| try view.capture(wi, result, first, info, special);
     if (tpl) |template| try template.record(alloc, wi.key, season.id, info, special);
 }
 
@@ -396,7 +420,7 @@ fn validateTemplatePath(io: std.Io, alloc: Allocator, path: []const u8, cache_fi
     } else |err| if (err != error.FileNotFound) return err;
 }
 
-fn validateRuntimePaths(io: std.Io, alloc: Allocator, base: []const u8, anime: []const u8) !void {
+pub fn validateRuntimePaths(io: std.Io, alloc: Allocator, base: []const u8, anime: []const u8) !void {
     const source = try Dir.cwd().realPathFileAlloc(io, base, alloc);
     defer alloc.free(source);
     const target = try resolveOutputPath(io, alloc, anime);
@@ -408,7 +432,7 @@ fn validateRuntimePaths(io: std.Io, alloc: Allocator, base: []const u8, anime: [
 }
 
 /// 尚不存在的输出目录也要解析已存在的上级目录（可能是符号链接）。
-fn resolveOutputPath(io: std.Io, alloc: Allocator, path: []const u8) ![]u8 {
+pub fn resolveOutputPath(io: std.Io, alloc: Allocator, path: []const u8) ![]u8 {
     const cwd = try std.process.currentPathAlloc(io, alloc);
     defer alloc.free(cwd);
     const absolute = try Dir.path.resolveAlloc(alloc, &.{ cwd, path });
