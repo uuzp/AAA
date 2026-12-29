@@ -19,6 +19,7 @@ pub const ResolveSource = enum {
 };
 
 pub const ResolveFailure = enum {
+    offline_cache_miss,
     empty_search_term,
     llm_extract_failed,
     unresolved,
@@ -48,6 +49,7 @@ pub const RunSummary = struct {
     api_hits: usize = 0,
     api_llm_overrides: usize = 0,
     llm_fallback_hits: usize = 0,
+    offline_cache_misses: usize = 0,
     empty_search_term_skips: usize = 0,
     llm_extract_failed_skips: usize = 0,
     unresolved_skips: usize = 0,
@@ -68,6 +70,7 @@ pub const RunSummary = struct {
 
         self.skipped += 1;
         switch (result.failure orelse .unresolved) {
+            .offline_cache_miss => self.offline_cache_misses += 1,
             .empty_search_term => self.empty_search_term_skips += 1,
             .llm_extract_failed => self.llm_extract_failed_skips += 1,
             .unresolved => self.unresolved_skips += 1,
@@ -77,7 +80,7 @@ pub const RunSummary = struct {
     pub fn print(self: RunSummary) void {
         log.print("\n[SUMMARY] 条目总数: {}，成功解析: {}，跳过: {}\n", .{ self.total, self.resolved, self.skipped });
         log.print("[SUMMARY] 解析来源: 手动指定={}，cache={}，api={}，api+llm纠偏={}，llm兜底={}\n", .{ self.manual_hits, self.cache_hits, self.api_hits, self.api_llm_overrides, self.llm_fallback_hits });
-        log.print("[SUMMARY] 跳过原因: 空查询={}，LLM提取失败={}，其他未命中={}\n", .{ self.empty_search_term_skips, self.llm_extract_failed_skips, self.unresolved_skips });
+        log.print("[SUMMARY] 跳过原因: 离线缓存未命中={}，空查询={}，LLM提取失败={}，其他未命中={}\n", .{ self.offline_cache_misses, self.empty_search_term_skips, self.llm_extract_failed_skips, self.unresolved_skips });
     }
 };
 
@@ -161,11 +164,12 @@ fn getOrExtractLlmName(
     alloc: std.mem.Allocator,
     wi: WorkItem,
     llm_name_map: *LlmNameMap,
+    comptime remote: type,
 ) !?[]const u8 {
     if (llm_name_map.get(wi.key)) |cached| return cached;
 
     const label = llmLookupLabel(wi);
-    const name = (try api.llm.extractAnimeNameWithLLM(io, alloc, label)) orelse return null;
+    const name = (try remote.llm.extractAnimeNameWithLLM(io, alloc, label)) orelse return null;
     errdefer alloc.free(name);
     const key = try alloc.dupe(u8, wi.key);
     errdefer alloc.free(key);
@@ -181,33 +185,35 @@ pub fn resolveSeasonForWorkItem(
     cache_data: *cache.CacheData,
     llm_name_map: *LlmNameMap,
 ) !ResolveResult {
-    return resolveWithSubjectLookup(io, alloc, cfg, wi, cache_data, llm_name_map, api.getSeasonById);
+    return resolveWithApi(io, alloc, cfg, wi, cache_data, llm_name_map, api);
 }
 
-fn resolveWithSubjectLookup(
+fn resolveWithApi(
     io: std.Io,
     alloc: std.mem.Allocator,
     cfg: config.AppConfig,
     wi: WorkItem,
     cache_data: *cache.CacheData,
     llm_name_map: *LlmNameMap,
-    comptime lookup: anytype,
+    comptime remote: type,
 ) !ResolveResult {
     // 规则只覆盖本次解析，不更新自动匹配映射。移除规则后仍可使用原映射。
     if (cfg.overrides.subject(wi.key)) |id| {
         const season = if (cachedManualTitle(cache_data, wi.key, id, cfg.use_cn)) |title|
             try seasonFromCache(alloc, id, title)
-        else
-            lookup(io, alloc, id, cfg.use_cn) catch |err| {
-                const reason = switch (err) {
-                    error.SubjectNotAnime => "该条目不是动画",
-                    error.SubjectIdMismatch => "返回的条目 ID 不符",
-                    error.InvalidBangumiSubject => "条目信息不完整",
-                    else => @errorName(err),
-                };
-                log.err("手动指定的 Bangumi 条目无法使用: {s} → ID={d} ({s})，未回退自动匹配\n", .{ wi.key, id, reason });
-                return err;
+        else if (cfg.offline) {
+            log.err("离线模式下没有手动指定条目的同语言标题缓存: {s} → ID={d}，请先联网获取条目信息\n", .{ wi.key, id });
+            return error.OfflineSubjectNotCached;
+        } else remote.getSeasonById(io, alloc, id, cfg.use_cn) catch |err| {
+            const reason = switch (err) {
+                error.SubjectNotAnime => "该条目不是动画",
+                error.SubjectIdMismatch => "返回的条目 ID 不符",
+                error.InvalidBangumiSubject => "条目信息不完整",
+                else => @errorName(err),
             };
+            log.err("手动指定的 Bangumi 条目无法使用: {s} → ID={d} ({s})，未回退自动匹配\n", .{ wi.key, id, reason });
+            return err;
+        };
         log.print("  [MANUAL] 手动指定: ID={d}，名称={s}\n", .{ id, season.name });
         return .{ .season = season, .source = .manual };
     }
@@ -224,6 +230,12 @@ fn resolveWithSubjectLookup(
         }
     }
 
+    // 所有按名称搜索、LLM 校验及其二次查询都在这个离线出口之后。
+    if (cfg.offline) {
+        log.warn("离线模式下没有匹配的条目缓存，跳过: {s}\n", .{wi.key});
+        return .{ .failure = .offline_cache_miss };
+    }
+
     log.print("  [INFO] 查询关键词: {s}\n", .{wi.search_term});
     if (wi.search_term.len == 0) {
         log.print("  [WARN] 无法提取动画名称，跳过: {s}\n", .{wi.key});
@@ -231,7 +243,7 @@ fn resolveWithSubjectLookup(
     }
 
     log.print("  [INFO] 正在调用 Bangumi API 查询: {s}\n", .{wi.search_term});
-    const season_from_api = api.getSeason(io, alloc, wi.search_term, cfg.use_cn) catch |err| blk: {
+    const season_from_api = remote.getSeason(io, alloc, wi.search_term, cfg.use_cn) catch |err| blk: {
         log.print("  [WARN] Bangumi API 调用失败: {s}\n", .{@errorName(err)});
         break :blk null;
     };
@@ -243,12 +255,12 @@ fn resolveWithSubjectLookup(
         const verify = cfg.llm_api_key.len != 0 and filter.needVerifySeason(wi.key, s.name);
         if (verify) {
             log.print("  [VERIFY] API结果可能不匹配，使用LLM验证...\n", .{});
-            if (try getOrExtractLlmName(io, alloc, wi, llm_name_map)) |llm_name| {
+            if (try getOrExtractLlmName(io, alloc, wi, llm_name_map, remote)) |llm_name| {
                 log.print("  [LLM] LLM提取: {s}，与API对比: {s}\n", .{ llm_name, s.name });
 
                 if (!filter.namesRoughlyMatch(s.name, llm_name)) {
                     log.print("  [LLM] LLM与API不一致，使用LLM重新查询...\n", .{});
-                    const season_from_llm = api.getSeason(io, alloc, llm_name, cfg.use_cn) catch |err| blk_llm: {
+                    const season_from_llm = remote.getSeason(io, alloc, llm_name, cfg.use_cn) catch |err| blk_llm: {
                         log.print("  [WARN] Bangumi API (LLM关键字) 调用失败: {s}\n", .{@errorName(err)});
                         break :blk_llm null;
                     };
@@ -281,9 +293,9 @@ fn resolveWithSubjectLookup(
 
     if (cfg.llm_api_key.len == 0) return .{ .failure = .unresolved };
     log.print("  [WARN] 规则/API 提取失败，尝试使用 LLM 提取番剧名称...\n", .{});
-    if (try getOrExtractLlmName(io, alloc, wi, llm_name_map)) |llm_name| {
+    if (try getOrExtractLlmName(io, alloc, wi, llm_name_map, remote)) |llm_name| {
         log.print("  [LLM] LLM 提取成功，重新调用 Bangumi API 查询: {s}\n", .{llm_name});
-        const season_from_llm = api.getSeason(io, alloc, llm_name, cfg.use_cn) catch |err| blk2: {
+        const season_from_llm = remote.getSeason(io, alloc, llm_name, cfg.use_cn) catch |err| blk2: {
             log.print("  [WARN] Bangumi API (LLM关键字) 调用失败: {s}\n", .{@errorName(err)});
             break :blk2 null;
         };
@@ -340,6 +352,63 @@ fn makeWorkItem(alloc: std.mem.Allocator, search_term: []const u8) !WorkItem {
         .treat_unmarked_as_s1 = false,
         .series_hint = null,
     };
+}
+
+/// 模拟在线指定 ID 失败；任何名称搜索或 LLM 请求都表示缓存/离线分支失效。
+const StubApi = struct {
+    fn getSeasonById(_: std.Io, _: std.mem.Allocator, id: i32, use_cn: bool) anyerror!api.Season {
+        try std.testing.expectEqual(42, id);
+        try std.testing.expect(use_cn);
+        return error.NetworkDown;
+    }
+
+    fn getSeason(_: std.Io, _: std.mem.Allocator, _: []const u8, _: bool) anyerror!?api.Season {
+        @panic("unexpected Bangumi search");
+    }
+
+    const llm = struct {
+        fn extractAnimeNameWithLLM(_: std.Io, _: std.mem.Allocator, _: []const u8) anyerror!?[]const u8 {
+            @panic("unexpected LLM request");
+        }
+    };
+};
+
+test "offline resolver skips missing or mismatched cache without a search or LLM request" {
+    const t = std.testing;
+    const alloc = t.allocator;
+    var data = cache.CacheData.init(alloc);
+    defer data.deinit(alloc);
+    var llm_names = LlmNameMap.init(alloc);
+    defer deinitLlmNameMap(alloc, &llm_names);
+    const wi = try makeWorkItem(alloc, "Demo Search");
+    defer wi.deinit(alloc);
+    var cfg = testConfig();
+    cfg.offline = true;
+    cfg.llm_api_key = "test-only";
+
+    var miss = try resolveWithApi(t.io, alloc, cfg, wi, &data, &llm_names, StubApi);
+    defer miss.deinit(alloc);
+    try t.expectEqual(ResolveFailure.offline_cache_miss, miss.failure.?);
+    try t.expect(miss.season == null and !miss.used_llm and !miss.cache_updated);
+    try t.expectEqual(0, data.work_items.count());
+    try t.expectEqual(0, llm_names.count());
+    var summary: RunSummary = .{};
+    summary.record(miss);
+    try t.expectEqual(1, summary.offline_cache_misses);
+    try t.expectEqual(1, summary.skipped);
+    try t.expectEqual(0, summary.unresolved_skips);
+
+    try upsertWorkItemCacheEntry(alloc, &data, wi, 7, "原名", false);
+    var wrong_language = try resolveWithApi(t.io, alloc, cfg, wi, &data, &llm_names, StubApi);
+    defer wrong_language.deinit(alloc);
+    try t.expectEqual(ResolveFailure.offline_cache_miss, wrong_language.failure.?);
+
+    cfg.use_cn = false;
+    var hit = try resolveWithApi(t.io, alloc, cfg, wi, &data, &llm_names, StubApi);
+    defer hit.deinit(alloc);
+    try t.expectEqual(ResolveSource.cache, hit.source.?);
+    try t.expectEqualStrings("原名", hit.season.?.name);
+    try t.expect(!hit.used_llm and !hit.cache_updated);
 }
 
 test "RunSummary records resolver sources and failure buckets" {
@@ -438,7 +507,8 @@ test "manual subject ID overrides a stale match without replacing the automatic 
     defer rules.deinit(alloc);
     var cfg = testConfig();
     cfg.overrides = rules;
-    var chosen = try resolveSeasonForWorkItem(std.Io.failing, alloc, cfg, wi, &data, &llm_names);
+    cfg.offline = true;
+    var chosen = try resolveWithApi(t.io, alloc, cfg, wi, &data, &llm_names, StubApi);
     defer chosen.deinit(alloc);
     try t.expectEqual(ResolveSource.manual, chosen.source.?);
     try t.expectEqual(42, chosen.season.?.id);
@@ -455,16 +525,11 @@ test "manual subject ID overrides a stale match without replacing the automatic 
     data.seasons.getPtr("42").?.use_cn = null;
     try t.expect(cachedManualTitle(&data, wi.key, 42, true) == null);
     // 断网且无同语言缓存时必须报错，不能悄悄回到旧条目 7。
-    const offline = struct {
-        fn lookup(_: std.Io, _: std.mem.Allocator, id: i32, use_cn: bool) anyerror!api.Season {
-            try std.testing.expectEqual(42, id);
-            try std.testing.expect(use_cn);
-            return error.NetworkDown;
-        }
-    };
-    try t.expectError(error.NetworkDown, resolveWithSubjectLookup(t.io, alloc, cfg, wi, &data, &llm_names, offline.lookup));
+    try t.expectError(error.OfflineSubjectNotCached, resolveWithApi(t.io, alloc, cfg, wi, &data, &llm_names, StubApi));
+    cfg.offline = false;
+    try t.expectError(error.NetworkDown, resolveWithApi(t.io, alloc, cfg, wi, &data, &llm_names, StubApi));
     cfg.overrides = .{};
-    var restored = try resolveSeasonForWorkItem(std.Io.failing, alloc, cfg, wi, &data, &llm_names);
+    var restored = try resolveWithApi(t.io, alloc, cfg, wi, &data, &llm_names, StubApi);
     defer restored.deinit(alloc);
     try t.expectEqual(ResolveSource.cache, restored.source.?);
     try t.expectEqual(7, restored.season.?.id);

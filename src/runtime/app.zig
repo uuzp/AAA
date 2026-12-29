@@ -9,14 +9,16 @@ const api = @import("../services/api.zig");
 const cache = @import("../io/cache.zig");
 const scan = @import("../io/scan.zig");
 const link = @import("../io/link.zig");
+const Template = @import("../io/template.zig").Template;
 const rename = @import("../io/rename.zig");
 const resolver = @import("resolver.zig");
 const util = @import("../io/util.zig");
 
 pub fn run(io: std.Io, alloc: Allocator, cfg: config.AppConfig) !void {
+    const preview = cfg.dry_run or cfg.export_path != null;
     api.llm.configure(.{
         .url = cfg.llm_url,
-        .api_key = cfg.llm_api_key,
+        .api_key = if (cfg.offline) "" else cfg.llm_api_key,
         .model = cfg.llm_model,
         .prompt_template = cfg.llm_prompt_template,
     });
@@ -24,10 +26,12 @@ pub fn run(io: std.Io, alloc: Allocator, cfg: config.AppConfig) !void {
     api.configureBangumi(.{ .user_agent = cfg.bangumi_user_agent });
     defer api.configureBangumi(.{});
 
-    if (cfg.dry_run) log.info("仅预览：不会写入输出、缓存或日志。\n", .{});
+    if (preview) log.info("仅预览：不会写入媒体目录、缓存或日志。\n", .{});
+    if (cfg.offline) log.info("离线模式：仅使用本地缓存，不访问 Bangumi 或 OpenRouter。\n", .{});
     try validateRuntimePaths(io, alloc, cfg.base, cfg.anime);
     const cache_file = try Dir.path.join(alloc, &.{ cfg.cache_dir, "cache.json" });
     defer alloc.free(cache_file);
+    if (cfg.export_path) |path| try validateTemplatePath(io, alloc, path, cache_file);
     var data = cache.loadCache(io, alloc, cache_file) catch |err| {
         log.err("缓存读取失败，已保留原文件: {s} ({s})\n", .{ cache_file, @errorName(err) });
         return err;
@@ -41,46 +45,57 @@ pub fn run(io: std.Io, alloc: Allocator, cfg: config.AppConfig) !void {
         for (top_folders) |folder| alloc.free(folder);
         alloc.free(top_folders);
     }
-    if (top_folders.len == 0) {
-        try cfg.overrides.validateItems(&.{});
-        log.warn("目录下没有找到任何文件夹: {s}\n", .{cfg.base});
-        return;
-    }
+    if (top_folders.len == 0) log.warn("目录下没有找到任何文件夹: {s}\n", .{cfg.base});
     const items = try scan.buildWorkItems(io, alloc, cfg.base, top_folders, cfg.filter_custom_rules);
     defer {
         for (items) |wi| wi.deinit(alloc);
         alloc.free(items);
     }
 
-    try cfg.overrides.validateItems(items);
+    try cfg.overrides.validateItems(alloc, items);
     std.mem.sort(scan.WorkItem, items, {}, struct {
         fn less(_: void, a: scan.WorkItem, b: scan.WorkItem) bool {
             return std.mem.lessThan(u8, a.key, b.key);
         }
     }.less);
-    if (!cfg.dry_run) try Dir.cwd().createDirPath(io, cfg.anime);
+    var tpl: Template = .{};
+    defer tpl.deinit(alloc);
     var llm_names = resolver.LlmNameMap.init(alloc);
     defer resolver.deinitLlmNameMap(alloc, &llm_names);
     var resolved: resolver.RunSummary = .{};
-    var output: link.Summary = .{ .dry_run = cfg.dry_run };
+    var output: link.Summary = .{ .dry_run = preview, .defer_writes = !preview };
     defer output.deinit(alloc);
     var missing: MissingSummary = .{};
+    defer missing.deinit(alloc);
     for (items, 0..) |wi, idx| {
         log.print("\n[{}/{}] 处理: {s}\n", .{ idx + 1, items.len, wi.key });
         var result = try resolver.resolveSeasonForWorkItem(io, alloc, cfg, wi, &data, &llm_names);
         defer result.deinit(alloc);
         resolved.record(result);
-        try processOneWorkItem(io, alloc, cfg, wi, result.season, &data, &output, &missing);
+        try processOneWorkItem(io, alloc, cfg, wi, result.season, &data, &output, &missing, if (cfg.export_path != null) &tpl else null);
     }
 
-    if (!cfg.dry_run) try cache.saveCache(io, cache_file, &data);
+    try missing.report(alloc, &data);
+    // 整批规则、目标路径均已检查；不重复联网或重新匹配。
+    if (cfg.export_path) |path| {
+        tpl.save(io, alloc, path) catch |err| {
+            log.err("无法创建纠错模板: {s} ({s})\n", .{ path, @errorName(err) });
+            return err;
+        };
+        log.info("纠错模板已保存：{s}\n", .{path});
+    }
+    if (!preview and items.len > 0) {
+        try validateRuntimePaths(io, alloc, cfg.base, cfg.anime);
+        try output.commit(io, alloc, cfg.anime);
+        if (!cfg.offline) try cache.saveCache(io, cache_file, &data);
+    }
     resolved.print();
-    log.print("[SUMMARY] 正片核对={} 个条目，缺集条目={}，缺少视频={} 集，未核对={} 个条目\n", .{ missing.checked, missing.incomplete, missing.count, items.len - missing.checked });
-    if (cfg.dry_run) {
-        log.print("[DRY-RUN] 计划创建={}，已有跳过={}，本轮目标重名={}。未写入文件。\n", .{ output.planned, output.existing, output.conflicts });
+    log.print("[SUMMARY] 正片核对={} 部，缺集={} 部，缺少视频={} 集，未核对={} 个处理单元\n", .{ missing.groups.count(), missing.incomplete, missing.count, items.len - missing.checked });
+    if (preview) {
+        log.print("[DRY-RUN] 计划创建={}，已有跳过={}，本轮目标冲突={}。未写入媒体。\n", .{ output.planned, output.existing, output.conflicts });
         return;
     }
-    log.print("[SUMMARY] 新建硬链接={}，复制={}，保留已有文件={}\n", .{ output.linked, output.copied, output.existing });
+    log.print("[SUMMARY] 新建硬链接={}，复制={}，保留已有文件={}，本轮目标冲突={}\n", .{ output.linked, output.copied, output.existing, output.conflicts });
 }
 
 fn syncCacheRoots(alloc: Allocator, cfg: config.AppConfig, data: *cache.CacheData) !void {
@@ -126,6 +141,16 @@ const EpisodeResult = struct {
     fetched_at: ?i64,
 };
 
+fn offlineEpisodes(alloc: Allocator, use_cn: bool, id: i32, cached: ?cache.CachedSeasonInfo) !?EpisodeResult {
+    if (cached) |season| {
+        if (season.bangumi_season_id == id and (season.use_cn == null or season.use_cn == use_cn) and season.episodes.count() != 0) {
+            return .{ .list = try cachedEpisodes(alloc, season), .fetched_at = season.fetched_at };
+        }
+    }
+    log.warn("离线缓存中无可用剧集信息 (ID={d})，跳过正片。\n", .{id});
+    return null;
+}
+
 fn loadEpisodeList(io: std.Io, alloc: Allocator, use_cn: bool, id: i32, cached: ?cache.CachedSeasonInfo, files: []const scan.LocalFileInfo, comptime fetch: anytype) !?EpisodeResult {
     const now = std.Io.Timestamp.now(io, .real).toSeconds();
     if (cached) |season| {
@@ -159,6 +184,7 @@ fn processOneWorkItem(
     data: *cache.CacheData,
     summary: *link.Summary,
     missing: *MissingSummary,
+    tpl: ?*Template,
 ) !void {
     var files = try scan.scanLocalFiles(io, alloc, cfg.base, wi.input_rel, wi.season_filter, wi.treat_unmarked_as_s1, wi.series_hint);
     defer {
@@ -174,6 +200,7 @@ fn processOneWorkItem(
     }.less);
     const season = resolved orelse {
         try requireNoManualEpisodes(files.items);
+        if (cfg.offline) return;
         return link.writeFiles(io, alloc, cfg.anime, wi.output_rel, files.items, null, summary);
     };
     const folder = try util.sanitizeFilename(alloc, season.name);
@@ -193,24 +220,43 @@ fn processOneWorkItem(
         break :blk regular.items;
     };
 
+    var info: ?cache.CachedSeasonInfo = null;
     if (main_files.len > 0) {
         var buf: [32]u8 = undefined;
         const id = try std.fmt.bufPrint(&buf, "{d}", .{season.id});
-        var info: ?cache.CachedSeasonInfo = null;
-        if (try loadEpisodeList(io, alloc, cfg.use_cn, season.id, data.seasons.get(id), main_files, api.getEpisodes)) |eps| {
+        const cached = data.seasons.get(id);
+        // 同一番剧的不同来源共享本轮剧集清单，但各自匹配文件。
+        const list: ?EpisodeResult = if (missing.groups.contains(season.id) and cached != null)
+            .{ .list = try cachedEpisodes(alloc, cached.?), .fetched_at = cached.?.fetched_at }
+        else if (cfg.offline)
+            try offlineEpisodes(alloc, cfg.use_cn, season.id, cached)
+        else
+            try loadEpisodeList(io, alloc, cfg.use_cn, season.id, cached, main_files, api.getEpisodes);
+        if (list) |eps| {
             var episodes = eps.list;
             defer api.deinitEpisodeList(alloc, &episodes);
             try cache.updateCache(alloc, &data.seasons, season, episodes, main_files, &util.default_video_exts, &util.default_subtitle_exts);
             const updated = data.seasons.getPtr(id).?;
             updated.fetched_at = eps.fetched_at;
-            updated.use_cn = if (eps.fetched_at != null) cfg.use_cn else null;
+            updated.use_cn = if (cfg.offline or eps.fetched_at != null) cfg.use_cn else null;
             info = updated.*;
             try missing.record(alloc, updated.*);
         } else try requireNoManualEpisodes(main_files);
-        // 先输出本条结果，避免下一条同 Bangumi ID 的映射覆盖本条。
-        try link.writeFiles(io, alloc, cfg.anime, folder, main_files, info, summary);
+        // 在同一 ID 的下一条映射替换缓存前，把本条的最终路径加入计划。
+        if (info != null or !cfg.offline) try link.writeFiles(io, alloc, cfg.anime, folder, main_files, info, summary);
     }
-    if (extras.items.len > 0) try writeSpecials(io, alloc, cfg, season.id, folder, extras.items, summary);
+    var special: ?cache.CachedSeasonInfo = null;
+    defer if (special) |*value| value.deinit(alloc);
+    if (extras.items.len > 0) {
+        if (cfg.offline) {
+            try requireNoManualEpisodes(extras.items);
+            log.warn("离线模式没有特典元数据，已跳过 {d} 个特典目录文件。\n", .{extras.items.len});
+        } else {
+            special = try matchSpecials(io, alloc, cfg, season.id, folder, extras.items);
+            try link.writeFiles(io, alloc, cfg.anime, folder, extras.items, special, summary);
+        }
+    }
+    if (tpl) |template| try template.record(alloc, wi.key, season.id, info, special);
 }
 
 fn inSpecialFolder(rel: []const u8, folders: []const []const u8) bool {
@@ -219,14 +265,14 @@ fn inSpecialFolder(rel: []const u8, folders: []const []const u8) bool {
     return false;
 }
 
-fn writeSpecials(io: std.Io, alloc: Allocator, cfg: config.AppConfig, id: i32, folder: []const u8, files: []scan.LocalFileInfo, summary: *link.Summary) !void {
+fn matchSpecials(io: std.Io, alloc: Allocator, cfg: config.AppConfig, id: i32, folder: []const u8, files: []scan.LocalFileInfo) !?cache.CachedSeasonInfo {
     var candidates: std.ArrayList(scan.LocalFileInfo) = .empty;
     defer candidates.deinit(alloc);
     for (files) |file| {
         if (file.manual_episode != null or scan.isLikelySpecialEpisodeName(file.name_only)) try candidates.append(alloc, file);
     }
     var info: ?cache.CachedSeasonInfo = null;
-    defer if (info) |*value| value.deinit(alloc);
+    errdefer if (info) |*value| value.deinit(alloc);
     if (candidates.items.len != 0) {
         const result = api.getEpisodesByType(io, alloc, id, cfg.use_cn, 1) catch |err| blk: {
             if (err == error.OutOfMemory) return error.OutOfMemory;
@@ -240,7 +286,7 @@ fn writeSpecials(io: std.Io, alloc: Allocator, cfg: config.AppConfig, id: i32, f
         }
     }
     if (info == null) try requireNoManualEpisodes(files);
-    try link.writeFiles(io, alloc, cfg.anime, folder, files, info, summary);
+    return info;
 }
 
 fn requireNoManualEpisodes(files: []const scan.LocalFileInfo) !void {
@@ -253,23 +299,55 @@ fn requireNoManualEpisodes(files: []const scan.LocalFileInfo) !void {
 }
 
 const MissingSummary = struct {
+    groups: std.array_hash_map.Auto(i32, std.ArrayList(f64)) = .empty,
     checked: usize = 0,
     incomplete: usize = 0,
     count: usize = 0,
 
+    fn deinit(self: *MissingSummary, alloc: Allocator) void {
+        for (self.groups.values()) |*group| group.deinit(alloc);
+        self.groups.deinit(alloc);
+    }
+
     fn record(self: *MissingSummary, alloc: Allocator, info: cache.CachedSeasonInfo) !void {
         const numbers = try cache.missingEpisodes(alloc, info);
-        defer alloc.free(numbers);
+        errdefer alloc.free(numbers);
+        const slot = try self.groups.getOrPut(alloc, info.bangumi_season_id);
         self.checked += 1;
-        if (numbers.len == 0) {
-            log.print("  [正片] {s}：已匹配全部 {} 集视频\n", .{ info.bangumi_season_name, info.episodes.count() });
+        if (!slot.found_existing) {
+            slot.value_ptr.* = .fromOwnedSlice(numbers);
             return;
         }
-        self.incomplete += 1;
-        self.count += numbers.len;
-        const ranges = try formatMissing(alloc, numbers);
-        defer alloc.free(ranges);
-        log.print("  [缺集] {s}：{} 集未匹配到视频（{s}）\n", .{ info.bangumi_season_name, numbers.len, ranges });
+        defer alloc.free(numbers);
+        // 同一条目在每个来源都缺少的集号才算缺集。两列已升序，原位求交集。
+        const previous = slot.value_ptr;
+        var write: usize = 0;
+        var i: usize = 0;
+        for (previous.items) |n| {
+            while (i < numbers.len and numbers[i] < n) i += 1;
+            if (i == numbers.len) break;
+            if (numbers[i] == n) {
+                previous.items[write] = n;
+                write += 1;
+            }
+        }
+        previous.shrinkRetainingCapacity(write);
+    }
+
+    fn report(self: *MissingSummary, alloc: Allocator, data: *const cache.CacheData) !void {
+        for (self.groups.keys(), self.groups.values()) |id, group| {
+            var buf: [32]u8 = undefined;
+            const info = data.seasons.get(try std.fmt.bufPrint(&buf, "{d}", .{id})).?;
+            if (group.items.len == 0) {
+                log.print("  [正片] {s} (ID={d})：已匹配全部 {} 集视频\n", .{ info.bangumi_season_name, id, info.episodes.count() });
+                continue;
+            }
+            self.incomplete += 1;
+            self.count += group.items.len;
+            const ranges = try formatMissing(alloc, group.items);
+            defer alloc.free(ranges);
+            log.print("  [缺集] {s} (ID={d})：{} 集未匹配到视频（{s}）\n", .{ info.bangumi_season_name, id, group.items.len, ranges });
+        }
     }
 };
 
@@ -288,6 +366,23 @@ fn formatMissing(alloc: Allocator, numbers: []const f64) ![]u8 {
         i += 1;
     }
     return buf.toOwnedSlice(alloc);
+}
+
+fn validateTemplatePath(io: std.Io, alloc: Allocator, path: []const u8, cache_file: []const u8) !void {
+    const target = try resolveOutputPath(io, alloc, path);
+    defer alloc.free(target);
+    const reserved = try resolveOutputPath(io, alloc, cache_file);
+    defer alloc.free(reserved);
+    const legacy = try Dir.path.join(alloc, &.{ Dir.path.dirname(reserved).?, "cache.yaml" });
+    defer alloc.free(legacy);
+    if (pathEquals(target, reserved) or pathEquals(target, legacy)) {
+        log.err("不能把纠错模板写到缓存文件: {s}\n", .{path});
+        return error.InvalidTemplatePath;
+    }
+    if (Dir.cwd().statFile(io, path, .{ .follow_symlinks = false })) |_| {
+        log.err("纠错模板已存在，请指定新文件: {s}\n", .{path});
+        return error.PathAlreadyExists;
+    } else |err| if (err != error.FileNotFound) return err;
 }
 
 fn validateRuntimePaths(io: std.Io, alloc: Allocator, base: []const u8, anime: []const u8) !void {
@@ -448,4 +543,107 @@ test "offline dry run never creates the output tree or rewrites cache" {
     try t.expectEqualStrings("A", result);
     try tmp.dir.access(t.io, "out/Show/E1 - first.mkv", .{});
     try t.expectError(error.FileNotFound, tmp.dir.access(t.io, "out/Show/E2 - second.mkv", .{}));
+}
+
+test "offline preflight rejects a late correction before creating any media, and exports reusable rules" {
+    const t = std.testing;
+    const alloc = t.allocator;
+    var tmp = t.tmpDir(.{});
+    defer tmp.cleanup();
+    for ([_][]const u8{ "input/A", "input/Z", "cache" }) |dir| try tmp.dir.createDirPath(t.io, dir);
+    try tmp.dir.writeFile(t.io, .{ .sub_path = "input/A/first.mkv", .data = "a" });
+    try tmp.dir.writeFile(t.io, .{ .sub_path = "input/Z/second.mkv", .data = "z" });
+    try tmp.dir.writeFile(t.io, .{ .sub_path = "test.toml", .data = "[paths]\nbase=\"input\"\nanime=\"out\"" });
+    const path = try tmp.dir.realPathFileAlloc(t.io, "test.toml", alloc);
+    defer alloc.free(path);
+    var cfg = try config.loadFromFile(t.io, alloc, path, "");
+    defer config.deinit(&cfg, alloc);
+    cfg.offline = true;
+    const rules = @import("../io/overrides.zig");
+    const cache_json =
+        \\{"version":2,"work_items":{},"seasons":{"42":{
+        \\  "bangumi_season_id":42,"bangumi_season_name":"Show","total_bangumi_episodes":2,
+        \\  "use_cn":true,"fetched_at":1,"episodes":{
+        \\    "E1":{"bangumi_sort":1,"bangumi_name":"first"},
+        \\    "E2":{"bangumi_sort":2,"bangumi_name":"second"}
+        \\  }
+        \\}}}
+    ;
+    try tmp.dir.writeFile(t.io, .{ .sub_path = "cache/cache.json", .data = cache_json });
+    cfg.overrides = try rules.parse(alloc,
+        \\{"A":{"subject_id":42,"episodes":{"first.mkv":1}},"Z":{"subject_id":42,"episodes":{"second.mkv":99}}}
+    );
+    try t.expectError(error.ManualEpisodeNotFound, run(t.io, alloc, cfg));
+    try t.expectError(error.FileNotFound, tmp.dir.access(t.io, "out", .{}));
+    cfg.overrides.deinit(alloc);
+    cfg.overrides = try rules.parse(alloc,
+        \\{"A":{"subject_id":42,"episodes":{"first.mkv":1}},"Z":{"subject_id":42,"episodes":{"second.mkv":2}}}
+    );
+    const export_path = try Dir.path.join(alloc, &.{ Dir.path.dirname(path).?, "review.json" });
+    defer alloc.free(export_path);
+    cfg.export_path = export_path;
+    try run(t.io, alloc, cfg);
+    try t.expectError(error.FileNotFound, tmp.dir.access(t.io, "out", .{}));
+    try t.expectError(error.PathAlreadyExists, run(t.io, alloc, cfg));
+    cfg.overrides.deinit(alloc);
+    cfg.overrides = try rules.load(t.io, alloc, export_path);
+    cfg.export_path = null;
+    try run(t.io, alloc, cfg);
+    try tmp.dir.access(t.io, "out/Show/E1 - first.mkv", .{});
+    try tmp.dir.access(t.io, "out/Show/E2 - second.mkv", .{});
+    const after = try tmp.dir.readFileAlloc(t.io, "cache/cache.json", alloc, .limited(4096));
+    defer alloc.free(after);
+    try t.expectEqualStrings(cache_json, after);
+}
+
+test "offline episode matching accepts stale data but not another language or subject" {
+    const t = std.testing;
+    var episodes: api.EpisodeList = .empty;
+    defer episodes.deinit(t.allocator);
+    try episodes.append(t.allocator, .{ .sort = 1, .name = "pilot" });
+    var season = try cache.buildTempSeasonInfoForRename(t.allocator, 1, "Title", episodes, &.{}, &util.default_video_exts, &util.default_subtitle_exts, "E");
+    defer season.deinit(t.allocator);
+    season.use_cn = true;
+    season.fetched_at = 1;
+    try t.expect(try offlineEpisodes(t.allocator, true, 1, null) == null);
+    try t.expect(try offlineEpisodes(t.allocator, true, 2, season) == null);
+    try t.expect(try offlineEpisodes(t.allocator, false, 1, season) == null);
+    var old = (try offlineEpisodes(t.allocator, true, 1, season)).?;
+    defer api.deinitEpisodeList(t.allocator, &old.list);
+    try t.expectEqual(1, old.fetched_at);
+    try t.expectEqualStrings("pilot", old.list.items[0].name);
+}
+
+test "a template cannot occupy either cache filename when the cache is absent" {
+    const t = std.testing;
+    var tmp = t.tmpDir(.{});
+    defer tmp.cleanup();
+    const root = try tmp.dir.realPathFileAlloc(t.io, ".", t.allocator);
+    defer t.allocator.free(root);
+    const json = try Dir.path.join(t.allocator, &.{ root, "cache.json" });
+    defer t.allocator.free(json);
+    const legacy = try Dir.path.join(t.allocator, &.{ root, "cache.yaml" });
+    defer t.allocator.free(legacy);
+    try t.expectError(error.InvalidTemplatePath, validateTemplatePath(t.io, t.allocator, json, json));
+    try t.expectError(error.InvalidTemplatePath, validateTemplatePath(t.io, t.allocator, legacy, json));
+}
+
+test "split sources only report episodes missing from every folder of the same subject" {
+    const t = std.testing;
+    const a = t.allocator;
+    var summary: MissingSummary = .{};
+    defer summary.deinit(a);
+    var episodes: api.EpisodeList = .empty;
+    defer episodes.deinit(a);
+    for ([_]f64{ 1, 2, 2.5, 3, 4 }) |n| try episodes.append(a, .{ .sort = n, .name = "episode" });
+    var files = [_]scan.LocalFileInfo{.{ .name_only = "clip", .ext = ".mkv", .full_path = "clip.mkv", .rel_path = "clip.mkv" }};
+    for ([_]f64{ 1, 4, 1 }) |n| {
+        files[0].manual_episode = n;
+        var info = try cache.buildTempSeasonInfoForRename(a, 42, "Show", episodes, &files, &util.default_video_exts, &util.default_subtitle_exts, "E");
+        defer info.deinit(a);
+        try summary.record(a, info);
+    }
+    try t.expectEqual(3, summary.checked);
+    try t.expectEqual(1, summary.groups.count());
+    try t.expectEqualSlices(f64, &.{ 2, 2.5, 3 }, summary.groups.get(42).?.items);
 }

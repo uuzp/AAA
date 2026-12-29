@@ -4,6 +4,8 @@ const std = @import("std");
 /// 包括LLM请求地址、APIkey、提示词、输入输出文件夹路径、启动参数等
 pub const AppConfig = struct {
     dry_run: bool = false,
+    offline: bool = false,
+    export_path: ?[]const u8 = null,
     overrides: @import("overrides.zig").Overrides = .{},
     base: []const u8, // 源目录
     anime: []const u8, // 输出目录
@@ -37,6 +39,8 @@ const DEFAULT_PROMPT_TEMPLATE =
 pub const CliOptions = struct {
     config_path: []const u8 = default_config_path,
     dry_run: bool = false,
+    offline: bool = false,
+    export_path: ?[]const u8 = null,
     overrides_path: ?[]const u8 = null,
 };
 
@@ -210,6 +214,18 @@ pub fn parseCliOptions(args: []const [:0]const u8) !CliOptions {
         const arg = args[i];
         if (std.mem.eql(u8, arg, "--help") or std.mem.eql(u8, arg, "-h")) return error.ShowUsage;
         if (std.mem.eql(u8, arg, "--dry-run") or std.mem.eql(u8, arg, "--preview") or std.mem.eql(u8, arg, "-n")) {
+            options.dry_run = true;
+            continue;
+        }
+        if (std.mem.eql(u8, arg, "--offline")) {
+            options.offline = true;
+            continue;
+        }
+        if (std.mem.eql(u8, arg, "--export-overrides")) {
+            if (options.export_path != null) return error.UnexpectedArgument;
+            i += 1;
+            if (i >= args.len or args[i].len == 0 or args[i][0] == '-') return error.MissingExportPath;
+            options.export_path = args[i];
             options.dry_run = true;
             continue;
         }
@@ -544,4 +560,16 @@ test "preview and override flags combine with existing CLI forms" {
     try t.expectEqualStrings("custom.toml", opts.config_path);
     try t.expectError(error.MissingOverridesPath, parseCliOptions(&.{ "aaa", "--overrides", "-n" }));
     try t.expectError(error.UnexpectedArgument, parseCliOptions(&.{ "aaa", "--overrides", "a.json", "--overrides", "b.json" }));
+}
+
+test "offline is independent; exporting corrections always previews" {
+    const t = std.testing;
+    const local = try parseCliOptions(&.{ "aaa", "--offline", "test.toml" });
+    try t.expect(local.offline and !local.dry_run);
+    const export_cli = try parseCliOptions(&.{ "aaa", "-c", "test.toml", "--export-overrides", "new.json", "--offline", "--overrides", "old.json" });
+    try t.expect(export_cli.offline and export_cli.dry_run);
+    try t.expectEqualStrings("new.json", export_cli.export_path.?);
+    try t.expectEqualStrings("old.json", export_cli.overrides_path.?);
+    try t.expectError(error.MissingExportPath, parseCliOptions(&.{ "aaa", "--export-overrides", "-n" }));
+    try t.expectError(error.UnexpectedArgument, parseCliOptions(&.{ "aaa", "--export-overrides", "a", "--export-overrides", "b" }));
 }

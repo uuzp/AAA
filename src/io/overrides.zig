@@ -29,12 +29,21 @@ pub const Overrides = struct {
         return rule.subject_id;
     }
 
-    pub fn validateItems(self: Overrides, items: []const scan.WorkItem) !void {
+    pub fn validateItems(self: Overrides, alloc: Allocator, items: []const scan.WorkItem) !void {
+        if (self.rules.count() == 0) return;
+        // 整库模板通常每部都有规则，避免为每个键重复线性查找。
+        var available = std.StringHashMap(void).init(alloc);
+        defer available.deinit();
+        for (items) |item| {
+            if (!self.rules.contains(item.key)) continue;
+            if ((try available.getOrPut(item.key)).found_existing) {
+                log.err("多个处理单元共用同一纠错键: {s}\n", .{item.key});
+                return error.AmbiguousOverrideItem;
+            }
+        }
         var keys = self.rules.keyIterator();
         while (keys.next()) |key| {
-            for (items) |item| {
-                if (std.mem.eql(u8, item.key, key.*)) break;
-            } else {
+            if (!available.contains(key.*)) {
                 log.err("纠错条目不存在，请核对预览中的条目键: {s}\n", .{key.*});
                 return error.UnknownOverrideItem;
             }
@@ -120,7 +129,7 @@ test "manual subject and episode corrections use exact, relative source paths" {
     const key = "Show" ++ Dir.path.sep_str ++ "S02";
     try t.expectEqual(42, rules.subject(key));
     try t.expectEqual(null, rules.subject("Other"));
-    try t.expectError(error.UnknownOverrideItem, rules.validateItems(&.{}));
+    try t.expectError(error.UnknownOverrideItem, rules.validateItems(t.allocator, &.{}));
     try t.expectError(error.UnknownOverrideFile, rules.apply(key, &.{}));
     var files = [_]scan.LocalFileInfo{.{ .rel_path = "subs" ++ Dir.path.sep_str ++ "ep.ass", .ext = ".ass", .name_only = "ep", .full_path = "" }};
     try rules.apply(key, &files);

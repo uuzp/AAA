@@ -63,15 +63,21 @@ Each top-level input folder represents a series. AAA recognizes season directori
 
 ```sh
 ./zig-out/bin/aaa --dry-run
+./zig-out/bin/aaa --export-overrides ./overrides.json
+# Edit incorrect entries, then preview with the corrections
 ./zig-out/bin/aaa -n --overrides ./overrides.json
 ./zig-out/bin/aaa --overrides ./overrides.json
 ```
 
 Preview (`--dry-run`, `--preview`, or `-n`) lists planned destinations, existing files, and name collisions. It writes no output, cache or log. It can still query Bangumi and, if configured, OpenRouter. The actual run scans again and never replaces existing files.
 
-Copy [overrides.example.json](overrides.example.json) and use exact, case-sensitive work item keys from the preview (e.g. `Demo`, `Demo/S02`, or `Demo::S2`). The optional `subject_id` selects a Bangumi anime before automatic lookup. Under `episodes`, map paths relative to the work item to episode numbers, including fractional values. Specify subtitles separately. CLI paths are relative to the working directory. Only runs with `--overrides` use the corrections. Invalid rules stop the run; previous output is not rolled back.
+Use `--export-overrides NEW.json` to preview and create an editable template of identified subjects and matched video/subtitle episode numbers, including specials. Only the template is written. Choose an existing parent directory and a new filename. This template is a mapping, not an execution log. Remove unneeded rules and paths that no longer exist.
 
-Missing episodes are regular entries in the Bangumi list without a matched video, including subtitle-only entries and potentially unaired episodes. Specials are excluded. Items without usable episode metadata are reported separately.
+Use `--offline -n` for a network-free preview. Without `-n`, offline mode still creates output. It uses cached regular episodes even after expiry, leaves the cache unchanged, skips missing automatic matches and configured special folders, and fails when a manual assignment requires unavailable metadata. It never calls Bangumi or OpenRouter.
+
+Alternatively, copy [overrides.example.json](overrides.example.json) and use exact, case-sensitive work item keys from the preview (e.g. `Demo`, `Demo/S02`, or `Demo::S2`). The optional `subject_id` selects a Bangumi anime before automatic lookup. Under `episodes`, map paths relative to the work item to episode numbers, including fractional values. Specify subtitles separately. CLI paths are relative to the working directory. Only runs with `--overrides` use the corrections. The entire batch is checked before writing media, so a late invalid rule prevents earlier output. Existing files and later collisions are skipped. Failures during actual writes, such as disk errors, do not roll back previous output.
+
+Folders sharing a Bangumi subject ID use the same episode list and keep separate file mappings. Missing episodes are regular entries without a matched video in any of those folders, including subtitle-only entries and potentially unaired episodes. Specials are excluded. Items without usable episode metadata are reported separately.
 
 ## LLM (optional)
 

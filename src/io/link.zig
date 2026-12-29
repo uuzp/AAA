@@ -6,53 +6,164 @@ const scan = @import("scan.zig");
 const cache = @import("cache.zig");
 const Dir = std.Io.Dir;
 
+const PlannedFile = struct {
+    src: []const u8,
+    dest: []const u8,
+    root_len: usize,
+    skip: bool = false,
+
+    fn relativeParent(self: PlannedFile, root: []const u8) ![]const u8 {
+        if (!std.mem.eql(u8, self.dest[0..self.root_len], root)) return error.InvalidOutputPath;
+        var rel = self.dest[self.root_len..];
+        if (Dir.path.isSep(rel[0])) rel = rel[1..];
+        return Dir.path.dirname(rel) orelse error.InvalidOutputPath;
+    }
+
+    fn deinit(self: PlannedFile, alloc: std.mem.Allocator) void {
+        alloc.free(self.src);
+        alloc.free(self.dest);
+    }
+};
+
 pub const Summary = struct {
     linked: usize = 0,
     copied: usize = 0,
     existing: usize = 0,
     dry_run: bool = false,
+    defer_writes: bool = false,
     planned: usize = 0,
     conflicts: usize = 0,
-    destinations: std.StringHashMapUnmanaged(void) = .empty,
+    destinations: std.StringHashMapUnmanaged(enum { file, directory }) = .empty,
+    pending: std.ArrayList(PlannedFile) = .empty,
+    failed: bool = false,
 
     pub fn deinit(self: *Summary, alloc: std.mem.Allocator) void {
-        var keys = self.destinations.keyIterator();
-        while (keys.next()) |key| alloc.free(key.*);
+        var entries = self.destinations.iterator();
+        while (entries.next()) |entry| {
+            // 目录键借用首个包含它的文件键前缀。
+            if (entry.value_ptr.* == .file) alloc.free(entry.key_ptr.*);
+        }
         self.destinations.deinit(alloc);
+        for (self.pending.items) |item| item.deinit(alloc);
+        self.pending.deinit(alloc);
     }
 
-    /// 预演不落盘，需在整次运行中记住先前工作单元占用的目标路径。
-    fn firstDestination(self: *Summary, alloc: std.mem.Allocator, dest: []const u8) !bool {
+    /// 先检查整条路径，再占用文件和其所有父目录；文件与目录重名也按先到先得。
+    fn reserveDestination(self: *Summary, alloc: std.mem.Allocator, dest: []const u8) !bool {
         const key = if (builtin.os.tag == .windows) blk: {
             const wide = try std.unicode.wtf8ToWtf16LeAlloc(alloc, dest);
             defer alloc.free(wide);
             for (wide) |*c| c.* = if (c.* == '/') '\\' else std.os.windows.toUpperWtf16(c.*);
             break :blk try std.unicode.wtf16LeToWtf8Alloc(alloc, wide);
         } else try alloc.dupe(u8, dest);
-        errdefer alloc.free(key);
-        if ((try self.destinations.getOrPut(alloc, key)).found_existing) {
-            alloc.free(key);
-            return false;
+        var reserved = false;
+        defer if (!reserved) alloc.free(key);
+        if (self.destinations.contains(key)) return false;
+        var parent_count: u32 = 0;
+        var path: []const u8 = key;
+        while (Dir.path.dirname(path)) |parent| {
+            if (self.destinations.get(parent)) |kind| {
+                if (kind == .file) return false;
+                break;
+            }
+            parent_count += 1;
+            path = parent;
+        }
+        try self.destinations.ensureUnusedCapacity(alloc, 1 + parent_count);
+        self.destinations.putAssumeCapacityNoClobber(key, .file);
+        reserved = true;
+        path = key;
+        for (0..parent_count) |_| {
+            path = Dir.path.dirname(path).?;
+            self.destinations.putAssumeCapacityNoClobber(path, .directory);
         }
         return true;
     }
 
-    fn preview(self: *Summary, io: std.Io, alloc: std.mem.Allocator, src: []const u8, dest: []const u8) !void {
-        const status: []const u8 = if (!try self.firstDestination(alloc, dest)) blk: {
-            self.conflicts += 1;
-            break :blk "本轮目标重名";
-        } else if (try exists(io, dest)) blk: {
+    fn plan(self: *Summary, io: std.Io, alloc: std.mem.Allocator, root: []const u8, src: []const u8, dest: []const u8) !void {
+        const status: []const u8 = if (try exists(io, dest)) blk: {
             self.existing += 1;
             break :blk "已有跳过";
+        } else if (!try self.reserveDestination(alloc, dest)) blk: {
+            self.conflicts += 1;
+            break :blk "本轮目标重名";
         } else blk: {
             self.planned += 1;
+            if (!self.dry_run) {
+                try self.pending.ensureUnusedCapacity(alloc, 1);
+                const source = try alloc.dupe(u8, src);
+                errdefer alloc.free(source);
+                self.pending.appendAssumeCapacity(.{
+                    .src = source,
+                    .dest = try alloc.dupe(u8, dest),
+                    .root_len = root.len,
+                });
+                return;
+            }
             break :blk "计划创建";
         };
-        log.print("  [DRY-RUN] {s}: {s} -> {s}\n", .{ status, src, dest });
+        if (self.dry_run) {
+            log.print("  [DRY-RUN] {s}: {s} -> {s}\n", .{ status, src, dest });
+        } else {
+            log.print("  [SKIP] {s}: {s} -> {s}\n", .{ status, src, dest });
+        }
+    }
+
+    /// 批量预检通过后才允许落盘。先只读复查整批，再按创建时的实际状态执行。
+    pub fn commit(self: *Summary, io: std.Io, alloc: std.mem.Allocator, root: []const u8) !void {
+        if (self.dry_run or !self.defer_writes) return;
+        if (self.failed) return error.OutputPreflightFailed;
+        if (self.pending.items.len == 0) return;
+        try checkRoot(io, root);
+        var last: []const u8 = "";
+        for (self.pending.items) |*item| {
+            const rel = try item.relativeParent(root);
+            if (!std.mem.eql(u8, last, rel)) {
+                alloc.free(try ensureDirectory(io, alloc, root, rel, true));
+                last = rel;
+            }
+            item.skip = try exists(io, item.dest);
+            if (item.skip) continue;
+            const source = try Dir.cwd().statFile(io, item.src, .{ .follow_symlinks = false });
+            if (source.kind != .file) return error.InvalidSourcePath;
+        }
+        try Dir.cwd().createDirPath(io, root);
+        try checkRoot(io, root);
+        last = "";
+        for (self.pending.items) |item| {
+            if (item.skip) {
+                self.existing += 1;
+                log.print("  [SKIP] 已存在，保留原文件: {s}\n", .{item.dest});
+                continue;
+            }
+            const rel = try item.relativeParent(root);
+            if (!std.mem.eql(u8, last, rel)) {
+                alloc.free(try ensureDirectory(io, alloc, root, rel, false));
+                last = rel;
+            }
+            try self.writeOne(io, alloc, item.src, item.dest);
+        }
+        for (self.pending.items) |item| item.deinit(alloc);
+        self.pending.clearRetainingCapacity();
+    }
+
+    fn writeOne(self: *Summary, io: std.Io, alloc: std.mem.Allocator, src: []const u8, dest: []const u8) !void {
+        const copied = linkOrCopy(io, alloc, src, dest) catch |err| switch (err) {
+            error.PathAlreadyExists => {
+                self.existing += 1;
+                log.print("  [SKIP] 已存在，保留原文件: {s}\n", .{dest});
+                return;
+            },
+            else => {
+                log.err("无法输出 {s} -> {s}: {s}\n", .{ src, dest, @errorName(err) });
+                return err;
+            },
+        };
+        if (copied) self.copied += 1 else self.linked += 1;
     }
 };
 
-/// 直接按最终名称写入。复用已扫描的文件，不清空目录，也不覆盖已有文件。
+/// 复用已扫描的文件，按最终名称预演、暂存计划或直接写入；不覆盖已有文件。
 pub fn writeFiles(
     io: std.Io,
     alloc: std.mem.Allocator,
@@ -63,9 +174,14 @@ pub fn writeFiles(
     summary: *Summary,
 ) !void {
     if (files.len == 0) return;
+    const planning = summary.dry_run or summary.defer_writes;
+    errdefer if (summary.defer_writes) {
+        summary.failed = true;
+    };
+    if (planning) try checkRoot(io, root);
     var names = try rename.buildNames(alloc, info);
     defer names.deinit();
-    const target = try ensureDirectory(io, alloc, root, folder, summary.dry_run);
+    const target = try ensureDirectory(io, alloc, root, folder, planning);
     defer alloc.free(target);
 
     var prev_parent: []const u8 = "";
@@ -77,7 +193,7 @@ pub fn writeFiles(
         if (!std.mem.eql(u8, parent, prev_parent)) {
             if (subdir) |p| alloc.free(p);
             subdir = null;
-            if (parent.len != 0) subdir = try ensureDirectory(io, alloc, target, parent, summary.dry_run);
+            if (parent.len != 0) subdir = try ensureDirectory(io, alloc, target, parent, planning);
             prev_parent = parent;
         }
         const name = names.get(file.rel_path) orelse Dir.path.basename(file.rel_path);
@@ -85,24 +201,20 @@ pub fn writeFiles(
         const dest = try Dir.path.join(alloc, &.{ subdir orelse target, name });
         defer alloc.free(dest);
 
-        if (summary.dry_run) {
-            try summary.preview(io, alloc, file.full_path, dest);
-            continue;
+        if (planning) {
+            try summary.plan(io, alloc, root, file.full_path, dest);
+        } else {
+            try summary.writeOne(io, alloc, file.full_path, dest);
         }
-
-        const copied = linkOrCopy(io, alloc, file.full_path, dest) catch |err| switch (err) {
-            error.PathAlreadyExists => {
-                summary.existing += 1;
-                log.print("  [SKIP] 已存在，保留原文件: {s}\n", .{dest});
-                continue;
-            },
-            else => {
-                log.err("无法输出 {s} -> {s}: {s}\n", .{ file.full_path, dest, @errorName(err) });
-                return err;
-            },
-        };
-        if (copied) summary.copied += 1 else summary.linked += 1;
     }
+}
+
+fn checkRoot(io: std.Io, root: []const u8) !void {
+    const st = Dir.cwd().statFile(io, root, .{ .follow_symlinks = false }) catch |err| {
+        if (err == error.FileNotFound) return;
+        return err;
+    };
+    if (st.kind != .directory) return error.InvalidOutputPath;
 }
 
 fn checkComponent(name: []const u8) !void {
@@ -253,4 +365,81 @@ test "preview and actual output both reject a symlinked subdirectory" {
     try t.expectError(error.InvalidOutputPath, writeFiles(t.io, alloc, base, "redirect", &files, null, &summary));
     summary.dry_run = false;
     try t.expectError(error.InvalidOutputPath, writeFiles(t.io, alloc, base, "redirect", &files, null, &summary));
+}
+
+test "deferred output owns paths, reserves directories and preserves files created before commit" {
+    const t = std.testing;
+    const alloc = t.allocator;
+    var tmp = t.tmpDir(.{});
+    defer tmp.cleanup();
+    const base = try tmp.dir.realPathFileAlloc(t.io, ".", alloc);
+    defer alloc.free(base);
+    const root = try Dir.path.join(alloc, &.{ base, "out" });
+    defer alloc.free(root);
+    try tmp.dir.writeFile(t.io, .{ .sub_path = "input.mkv", .data = "video" });
+    var summary: Summary = .{ .defer_writes = true };
+    defer summary.deinit(alloc);
+    {
+        const src = try Dir.path.join(alloc, &.{ base, "input.mkv" });
+        defer alloc.free(src);
+        const files = [_]scan.LocalFileInfo{
+            .{ .rel_path = "E01.mkv", .name_only = "E01", .ext = ".mkv", .full_path = src },
+            .{ .rel_path = "subs/E02.ass", .name_only = "E02", .ext = ".ass", .full_path = src },
+            .{ .rel_path = "E03.mkv", .name_only = "E03", .ext = ".mkv", .full_path = src },
+        };
+        try writeFiles(t.io, alloc, root, "Show", &files, null, &summary);
+        // 两个方向的文件/目录重名，以及另一个工作单元的同名文件。
+        const conflicts = [_]scan.LocalFileInfo{
+            .{ .rel_path = "E01.mkv/extra.srt", .name_only = "extra", .ext = ".srt", .full_path = src },
+            .{ .rel_path = "subs", .name_only = "subs", .ext = "", .full_path = src },
+            files[0],
+        };
+        try writeFiles(t.io, alloc, root, "Show", &conflicts, null, &summary);
+    }
+    try t.expectEqual(3, summary.planned);
+    try t.expectEqual(3, summary.conflicts);
+    try t.expectError(error.FileNotFound, tmp.dir.access(t.io, "out", .{}));
+    try t.expectEqual(1, (try tmp.dir.statFile(t.io, "input.mkv", .{})).nlink);
+    try tmp.dir.createDirPath(t.io, "out/Show");
+    try tmp.dir.writeFile(t.io, .{ .sub_path = "out/Show/E03.mkv", .data = "race" });
+    try summary.commit(t.io, alloc, root);
+    try summary.commit(t.io, alloc, root);
+    try t.expectEqual(2, summary.linked + summary.copied);
+    try t.expectEqual(1, summary.existing);
+    try tmp.dir.access(t.io, "out/Show/E01.mkv", .{});
+    try tmp.dir.access(t.io, "out/Show/subs/E02.ass", .{});
+    const kept = try tmp.dir.readFileAlloc(t.io, "out/Show/E03.mkv", alloc, .limited(32));
+    defer alloc.free(kept);
+    try t.expectEqualStrings("race", kept);
+}
+
+test "deferred output never starts a batch after a failed preflight or lost source" {
+    const t = std.testing;
+    const alloc = t.allocator;
+    var tmp = t.tmpDir(.{});
+    defer tmp.cleanup();
+    const base = try tmp.dir.realPathFileAlloc(t.io, ".", alloc);
+    defer alloc.free(base);
+    const root = try Dir.path.join(alloc, &.{ base, "missing", "out" });
+    defer alloc.free(root);
+    try tmp.dir.writeFile(t.io, .{ .sub_path = "input.mkv", .data = "video" });
+    const src = try Dir.path.join(alloc, &.{ base, "input.mkv" });
+    defer alloc.free(src);
+    const files = [_]scan.LocalFileInfo{
+        .{ .rel_path = "E01.mkv", .name_only = "E01", .ext = ".mkv", .full_path = src },
+    };
+    var failed: Summary = .{ .defer_writes = true };
+    defer failed.deinit(alloc);
+    try writeFiles(t.io, alloc, root, "Show", &files, null, &failed);
+    try t.expectError(error.InvalidOutputPath, writeFiles(t.io, alloc, root, "../escape", &files, null, &failed));
+    try t.expectError(error.OutputPreflightFailed, failed.commit(t.io, alloc, root));
+    try t.expectError(error.FileNotFound, tmp.dir.access(t.io, "missing", .{}));
+
+    var pending: Summary = .{ .defer_writes = true };
+    defer pending.deinit(alloc);
+    try writeFiles(t.io, alloc, root, "Show", &files, null, &pending);
+    try t.expectError(error.InvalidOutputPath, pending.commit(t.io, alloc, base));
+    try tmp.dir.deleteFile(t.io, "input.mkv");
+    try t.expectError(error.FileNotFound, pending.commit(t.io, alloc, root));
+    try t.expectError(error.FileNotFound, tmp.dir.access(t.io, "missing", .{}));
 }
